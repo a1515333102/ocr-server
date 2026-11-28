@@ -17,6 +17,14 @@ docker run -d --name ocr-server -p 8080:8080 --restart unless-stopped \
 
 或 `docker compose up -d`(配置见 `docker-compose.yml`)。
 
+**国内拉取加速**:GHCR 直连较慢,可改用南京大学镜像站(已验证可用):
+
+```bash
+docker pull ghcr.nju.edu.cn/a1515333102/ocr-server:latest
+docker run -d --name ocr-server -p 8080:8080 --restart unless-stopped \
+  ghcr.nju.edu.cn/a1515333102/ocr-server:latest
+```
+
 **免 Docker:** 到 [Releases](https://github.com/a1515333102/ocr-server/releases) 下载 `ocr-server-linux-x64.tar.gz`,解压到任意目录直接 `./ocr-server 8080`——内含二进制 + 运行库 + 模型,无需编译。产物在 Rocky Linux 9 容器里构建,**要求系统 glibc ≥ 2.28**(Rocky/Alma 8+、Ubuntu 20.04+、Debian 11+ 等);CentOS 7 裸机不支持,请改用上面的 Docker 方式(镜像自带系统,任何宿主机都能跑)。
 
 > CI:每次 push 到 main 自动构建并发布 GHCR 镜像;打 `v*` tag 自动发 Release。若在仓库 Secrets 里配置 `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`,会自动同步发布到 Docker Hub(Docker Hub 自带的 autobuild 功能已仅限付费账户,所以用 Actions 推送)。
