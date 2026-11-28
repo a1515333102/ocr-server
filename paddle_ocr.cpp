@@ -61,6 +61,11 @@ const int kRecPadW = 320;         // rec 宽度下限(不足补零)
 const int kRecMaxW = 1600;        // rec 宽度上限(超长文本行)
 const float kClsThresh = 0.9f;    // 方向分类置信度阈值
 
+// 老版 OpenCV(2.4)叫 CV_*,4.x 已移除;数值历代稳定,直接自定义,兼容 2.4~4.x
+const int kFindContoursMode = 1;    // RETR_LIST
+const int kFindContoursMethod = 2;  // CHAIN_APPROX_SIMPLE
+const int kImreadColor = 1;         // LOAD_IMAGE_COLOR / IMREAD_COLOR
+
 void SetErr(const OrtStatus* st, std::string& err, const std::string& what) {
   if (st) {
     err = what + ": " + ort->GetErrorMessage(st);
@@ -276,7 +281,7 @@ static void DetPost(const cv::Mat& img, const float* prob, int H, int W,
   bin.convertTo(bin8, CV_8U, 255.0);
 
   std::vector<std::vector<cv::Point> > contours;
-  cv::findContours(bin8, contours, CV_RETR_LIST, CV_CHAIN_APPROX_SIMPLE);
+  cv::findContours(bin8, contours, kFindContoursMode, kFindContoursMethod);
 
   std::vector<std::pair<cv::Point2f, cv::Mat> > lines;  // (左上角点, 裁剪图)
   for (size_t i = 0; i < contours.size(); ++i) {
@@ -523,7 +528,7 @@ std::string PaddleOcrRun(const std::vector<unsigned char>& bytes,
 
   cv::Mat img = cv::imdecode(
       cv::Mat(1, (int)bytes.size(), CV_8UC1, (void*)bytes.data()),
-      CV_LOAD_IMAGE_COLOR);
+      kImreadColor);
   if (img.empty()) {
     err = "图片解析失败(支持 jpg/png/bmp/webp 等常见格式)";
     return "";
