@@ -1,21 +1,15 @@
 # ============================================================
-# 多阶段构建:在 CentOS 7 里编译(glibc 2.17,产物兼容几乎所有 x86_64 Linux)
-# 运行镜像只装 OpenCV 运行库
+# 多阶段构建:Rocky Linux 9(预编译 onnxruntime 要求 glibc >= 2.28)
+# 运行镜像只装 OpenCV 运行库;镜像在任何有 Docker 的宿主机上都能跑
 # ============================================================
 
 # ---------- 编译阶段 ----------
-FROM centos:7 AS build
+FROM rockylinux:9 AS build
 
-# CentOS 7 已停止维护,yum 源切到 vault 归档
-RUN sed -i -e 's|^mirrorlist=|#mirrorlist=|g' \
-           -e 's|^#baseurl=http://mirror.centos.org|baseurl=http://vault.centos.org|g' \
-           /etc/yum.repos.d/CentOS-*.repo \
- && yum install -y epel-release \
- && sed -i -e 's|^metalink=|#metalink=|g' \
-           -e 's|^#baseurl=http://download.fedoraproject.org/pub/epel|baseurl=https://archives.fedoraproject.org/pub/archive/epel|g' \
-           /etc/yum.repos.d/epel*.repo \
- && yum install -y gcc gcc-c++ make curl curl-devel unzip python3 pkgconfig opencv-devel \
- && yum clean all
+RUN dnf install -y dnf-plugins-core epel-release \
+ && dnf config-manager --set-enabled crb \
+ && dnf install -y gcc gcc-c++ make curl curl-devel unzip python3 pkgconfig opencv-devel \
+ && dnf clean all
 
 WORKDIR /src
 COPY . .
@@ -23,13 +17,10 @@ COPY . .
 RUN bash build.sh
 
 # ---------- 运行阶段 ----------
-FROM centos:7
+FROM rockylinux:9
 
-RUN sed -i -e 's|^mirrorlist=|#mirrorlist=|g' \
-           -e 's|^#baseurl=http://mirror.centos.org|baseurl=http://vault.centos.org|g' \
-           /etc/yum.repos.d/CentOS-*.repo \
- && yum install -y opencv \
- && yum clean all
+RUN dnf install -y opencv || dnf install -y opencv-core \
+ && dnf clean all
 
 WORKDIR /app
 COPY --from=build /src/ocr-server .

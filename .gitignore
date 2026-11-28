@@ -9,3 +9,4 @@ tmp_models/
 out/
 *.whl
 *.tgz
+ort.json

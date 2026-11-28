@@ -17,7 +17,7 @@ docker run -d --name ocr-server -p 8080:8080 --restart unless-stopped \
 
 或 `docker compose up -d`(配置见 `docker-compose.yml`)。
 
-**免 Docker(CentOS 7+ 通用产物):** 到 [Releases](https://github.com/a1515333102/ocr-server/releases) 下载 `ocr-server-linux-x64.tar.gz`,解压到任意目录直接 `./ocr-server 8080`——内含二进制 + 运行库 + 模型,无需编译。产物在 CentOS 7(glibc 2.17)容器里构建,几乎所有 x86_64 Linux 都能跑。
+**免 Docker:** 到 [Releases](https://github.com/a1515333102/ocr-server/releases) 下载 `ocr-server-linux-x64.tar.gz`,解压到任意目录直接 `./ocr-server 8080`——内含二进制 + 运行库 + 模型,无需编译。产物在 Rocky Linux 9 容器里构建,**要求系统 glibc ≥ 2.28**(Rocky/Alma 8+、Ubuntu 20.04+、Debian 11+ 等);CentOS 7 裸机不支持,请改用上面的 Docker 方式(镜像自带系统,任何宿主机都能跑)。
 
 > CI:每次 push 到 main 自动构建并发布 GHCR 镜像;打 `v*` tag 自动发 Release。若在仓库 Secrets 里配置 `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`,会自动同步发布到 Docker Hub(Docker Hub 自带的 autobuild 功能已仅限付费账户,所以用 Actions 推送)。
 
@@ -143,6 +143,8 @@ ls lib/ models/          # 应有 libonnxruntime.so* 和 3 个 onnx + 1 个 txt
 ./ocr-server --selftest  # 看具体报错
 ldd lib/libonnxruntime.so | grep 'not found'   # 检查依赖
 ```
+
+**onnxruntime 从哪来**:NuGet 官方包 `Microsoft.ML.OnnxRuntime`(微软发布渠道,内含 linux-x64 动态库与 C 头文件),要求系统 glibc ≥ 2.28;CentOS 7 裸机不满足,请用 Docker。
 
 **PyPI / github 下载慢或失败**:脚本已内置多版本重试;仍失败时按脚本尾部的"手动方案"在别的机器下载后传上去。
 
