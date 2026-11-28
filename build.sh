@@ -9,7 +9,7 @@ cd "$(dirname "$0")"
 
 if command -v dnf >/dev/null 2>&1; then PKG="dnf"; else PKG="yum"; fi
 
-PKGS="gcc gcc-c++ make curl curl-devel unzip python3 pkgconfig opencv-devel"
+PKGS="gcc gcc-c++ make libcurl-devel unzip python3 pkgconfig opencv-devel"
 
 MAJOR=$(sed -n 's/.* release \([0-9]*\)\..*/\1/p' /etc/redhat-release 2>/dev/null || echo 0)
 echo "== 系统版本: $(cat /etc/redhat-release 2>/dev/null || echo 未知) =="$'\n'

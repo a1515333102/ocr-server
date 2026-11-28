@@ -6,9 +6,11 @@
 # ---------- 编译阶段 ----------
 FROM rockylinux:9 AS build
 
+# 注意:基础镜像自带 curl-minimal(含 libcurl 与 curl 命令),装 curl 会与之冲突;
+# 编译只需要 libcurl-devel 头文件
 RUN dnf install -y dnf-plugins-core epel-release \
  && dnf config-manager --set-enabled crb \
- && dnf install -y gcc gcc-c++ make curl curl-devel unzip python3 pkgconfig opencv-devel \
+ && dnf install -y gcc gcc-c++ make libcurl-devel unzip python3 pkgconfig opencv-devel \
  && dnf clean all
 
 WORKDIR /src
