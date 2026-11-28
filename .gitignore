@@ -10,3 +10,5 @@ out/
 *.whl
 *.tgz
 ort.json
+tok.json
+ort2.json
