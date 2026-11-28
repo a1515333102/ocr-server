@@ -3,6 +3,7 @@
 //
 // 接口:
 //   POST /ocr   body: {"url": "https://xxx/a.jpg"}
+//   POST /      不带路径直接 POST 根路径也可以,body 同上
 //   GET  /ocr?url=https://xxx/a.jpg
 //   GET  /ping
 //
@@ -353,13 +354,18 @@ static void HandleConnection(int fd) {
     return;
   }
 
-  if (path == "/" || path == "/ping") {
+  // 健康检查:GET / 或 GET /ping
+  if ((path == "/" || path == "/ping") &&
+      (method == "GET" || method == "HEAD")) {
     SendRaw(fd, 200, "application/json; charset=utf-8",
             "{\"code\":0,\"msg\":\"pong\"}");
     return;
   }
 
-  if (path == "/ocr") {
+  // 识别入口:/ocr;不带路径直接 POST / 也当作识别请求
+  const bool is_ocr = (path == "/ocr" || path == "/ocr/") ||
+                      (path == "/" && (method == "POST" || method == "PUT"));
+  if (is_ocr) {
     auto t0 = std::chrono::steady_clock::now();
     std::string url, errmsg;
     int status = 200;
@@ -468,6 +474,7 @@ static void PrintUsage() {
       << "\n"
       << "接口:\n"
       << "  POST /ocr   body: {\"url\":\"https://.../a.jpg\"}\n"
+      << "  POST /      不带路径直接 POST 根路径也可以,body 同上\n"
       << "  GET  /ocr?url=https://.../a.jpg\n"
       << "  GET  /ping\n"
       << "\n"

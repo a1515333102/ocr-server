@@ -61,6 +61,8 @@ curl -X POST 'http://127.0.0.1:8080/ocr' \
 {"url": "https://example.com/image.jpg"}
 ```
 
+> 不带路径直接 `POST http://ip:8080/` 也可以,效果完全相同;`GET /` 仍是健康检查。
+
 ### GET /ocr
 
 ```
