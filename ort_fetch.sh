@@ -8,7 +8,8 @@ cd "$(dirname "$0")"
 mkdir -p include lib tmp_ort
 rm -rf tmp_ort/pkg tmp_ort/ort.nupkg tmp_ort/ort.tgz
 
-hdrs_ok() { [ -f include/onnxruntime_c_api.h ] && [ -f include/onnxruntime_c.h ]; }
+# NuGet 包里只有 onnxruntime_c_api.h(无 c.h 包装,代码也只用前者)
+hdrs_ok() { [ -f include/onnxruntime_c_api.h ]; }
 
 # 按 ELF 里的 SONAME 补别名,保证运行时一定能按 DT_NEEDED 找到库
 fix_soname() {
