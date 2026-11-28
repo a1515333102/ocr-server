@@ -19,7 +19,10 @@ RUN bash build.sh
 # ---------- 运行阶段 ----------
 FROM rockylinux:9
 
-RUN dnf install -y opencv || dnf install -y opencv-core \
+# opencv 运行库在 CRB 仓库里,需要先启用(opencv-core 只装运行库,不带 GUI 依赖)
+RUN dnf install -y dnf-plugins-core epel-release \
+ && dnf config-manager --set-enabled crb \
+ && { dnf install -y opencv-core || dnf install -y opencv; } \
  && dnf clean all
 
 WORKDIR /app
