@@ -42,6 +42,23 @@ for V in 1.3.25 1.3.24 1.3.23 1.3.22 1.3.21 1.3.20 1.3.19 1.3.18 1.3.17 1.3.16; 
   # 字典 txt 只从模型目录拷(注意不能写 *models*,会误匹配 tmp_models 这个临时目录名)
   find tmp_models/pkg -path '*/models/*.txt' -exec cp {} models/ \; 2>/dev/null || true
   rm -rf tmp_models
+
+  # 新版 RapidOCR 的 wheel 不再附带字典 txt,从 PaddleOCR 官方仓库补齐
+  # (CI 可直连 github;国内裸机走 jsdelivr CDN)
+  if ! ls models/*keys*.txt >/dev/null 2>&1; then
+    echo "== 补齐识别字典 ppocr_keys_v1.txt =="
+    for u in \
+      "https://cdn.jsdelivr.net/gh/PaddlePaddle/PaddleOCR@main/ppocr/utils/dict/ppocr_keys_v1.txt" \
+      "https://raw.githubusercontent.com/PaddlePaddle/PaddleOCR/main/ppocr/utils/dict/ppocr_keys_v1.txt" \
+      "https://raw.githubusercontent.com/PaddlePaddle/PaddleOCR/release-2.7/ppocr/utils/dict/ppocr_keys_v1.txt"; do
+      echo "   $u"
+      curl -fsSL --connect-timeout 20 -o models/ppocr_keys_v1.txt "$u" || continue
+      L=$(grep -c '' models/ppocr_keys_v1.txt || echo 0)
+      [ "$L" -gt 1000 ] && { echo "   字典就绪($L 行)"; break; }
+      echo "   内容异常($L 行),换下一个源"
+    done
+    ls models/*keys*.txt >/dev/null 2>&1 || echo "   (未拿到字典,服务端将尝试模型内嵌字典)"
+  fi
   echo "== 模型就绪(models/):"
   ls models
   exit 0
