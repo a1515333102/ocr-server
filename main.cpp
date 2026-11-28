@@ -12,8 +12,8 @@
 //   失败: HTTP 400/500,body 为错误原因
 //
 // 编译(见 build.sh):
-//   g++ -std=c++11 -O2 -pthread main.cpp paddle_ocr.cpp \
-//       $(pkg-config --cflags --libs opencv) -Iinclude -Llib -lonnxruntime -lcurl
+//   g++ -std=c++11 -O2 -pthread main.cpp paddle_ocr.cpp -Iinclude -Llib -lonnxruntime -lcurl
+//   加上 pkg-config 的 OpenCV 头文件与库(opencv / opencv3 / opencv4 任一)
 //
 // 运行前先执行 ort_fetch.sh 和 models_fetch.sh 下载运行库与模型
 // ============================================================
@@ -445,9 +445,11 @@ static void ResolveDefaultModels(OcrParams& p) {
         p.rec_model = "models/" + n;
       else if (p.cls_model.empty() && n.find("cls") != std::string::npos)
         p.cls_model = "models/" + n;
-    } else if (n.size() > 4 && p.dict_file.empty() &&
-               n.find(".txt") != std::string::npos) {
-      p.dict_file = "models/" + n;
+    } else if (p.dict_file.empty() && n.size() > 4 &&
+               n.find(".txt") != std::string::npos &&
+               (n.find("keys") != std::string::npos ||
+                n.find("dict") != std::string::npos)) {
+      p.dict_file = "models/" + n;  // 只认字典文件,避免误选打包元数据 txt
     }
   }
   closedir(d);

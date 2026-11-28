@@ -17,12 +17,16 @@
 
 #include <opencv2/core/version.hpp>
 #ifdef CV_VERSION_EPOCH
-#include <opencv2/highgui/highgui.hpp>  // OpenCV 2.x:imdecode 在 highgui 里
+// OpenCV 2.x:头文件按 模块/模块.hpp 组织,imdecode 在 highgui
+#include <opencv2/core/core.hpp>
+#include <opencv2/imgproc/imgproc.hpp>
+#include <opencv2/highgui/highgui.hpp>
 #else
-#include <opencv2/imgcodecs.hpp>
-#endif
+// OpenCV 3.x / 4.x
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
+#include <opencv2/imgcodecs.hpp>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -213,11 +217,13 @@ static float BoxScore(const cv::Mat& pmap, const cv::Point2f pts[4]) {
                 cv::Rect(0, 0, pmap.cols, pmap.rows);
   if (rc.width < 1 || rc.height < 1) return 0.0f;
   cv::Mat mask = cv::Mat::zeros(rc.height, rc.width, CV_8UC1);
-  std::vector<std::vector<cv::Point> > pp(1);
+  cv::Point poly[4];
   for (int i = 0; i < 4; ++i)
-    pp[0].push_back(cv::Point((int)lrint(pts[i].x) - rc.x,
-                              (int)lrint(pts[i].y) - rc.y));
-  cv::fillPoly(mask, pp, cv::Scalar(1));
+    poly[i] = cv::Point((int)lrint(pts[i].x) - rc.x,
+                        (int)lrint(pts[i].y) - rc.y);
+  const cv::Point* ppts[1] = {poly};
+  int npts[1] = {4};
+  cv::fillPoly(mask, ppts, npts, 1, cv::Scalar(1));
   return (float)cv::mean(pmap(rc), mask)[0];
 }
 
@@ -269,7 +275,7 @@ static void DetPost(const cv::Mat& img, const float* prob, int H, int W,
   bin.convertTo(bin8, CV_8U, 255.0);
 
   std::vector<std::vector<cv::Point> > contours;
-  cv::findContours(bin8, contours, cv::RETR_LIST, cv::CHAIN_APPROX_SIMPLE);
+  cv::findContours(bin8, contours, CV_RETR_LIST, CV_CHAIN_APPROX_SIMPLE);
 
   std::vector<std::pair<cv::Point2f, cv::Mat> > lines;  // (左上角点, 裁剪图)
   for (size_t i = 0; i < contours.size(); ++i) {
@@ -393,6 +399,55 @@ static std::string RecLine(const cv::Mat& crop, std::string& err) {
   return CtcDecode(out.data(), (int)oshape[1], (int)oshape[2]);
 }
 
+// 新版 RapidOCR 的 rec onnx 把字典内嵌在模型元数据里(key: dict)
+static bool LoadDictFromModel(OrtSession* rec, std::string& err) {
+  OrtModelMetadata* meta = nullptr;
+  const OrtStatus* st = ort->GetModelMetadata(rec, &meta);
+  if (st) {
+    SetErr(st, err, "读取 rec 模型元数据失败");
+    return false;
+  }
+  OrtAllocator* al = nullptr;
+  st = ort->CreateAllocator(rec, g_mem, &al);
+  if (st) {
+    SetErr(st, err, "创建分配器失败");
+    ort->ReleaseModelMetadata(meta);
+    return false;
+  }
+  char* v = nullptr;
+  const char* keys[2] = {"dict", "characters"};
+  for (int i = 0; i < 2 && v == nullptr; ++i) {
+    st = ort->LookupCustomMetadataMap(meta, al, keys[i], &v);
+    if (st) {  // key 不存在等情况,继续试下一个
+      ort->ReleaseStatus(st);
+      st = nullptr;
+    }
+  }
+  std::string content;
+  if (v) {
+    content = v;
+    al->Free(al, v);
+  }
+  ort->ReleaseAllocator(al);
+  ort->ReleaseModelMetadata(meta);
+
+  if (content.empty()) return true;  // 交给上层统一报“字典为空”
+
+  size_t beg = 0;
+  while (beg <= content.size()) {
+    size_t nl = content.find('\n', beg);
+    std::string line = content.substr(beg, nl == std::string::npos
+                                             ? std::string::npos
+                                             : nl - beg);
+    while (!line.empty() && line[line.size() - 1] == '\r')
+      line.erase(line.size() - 1);
+    g_dict.push_back(line);  // 空行也占位,保证索引对齐
+    if (nl == std::string::npos) break;
+    beg = nl + 1;
+  }
+  return true;
+}
+
 }  // namespace
 
 // ---------------- 对外接口 ----------------
@@ -430,18 +485,23 @@ bool PaddleOcrInit(const OcrParams& p, std::string& err) {
     }
   }
 
-  std::ifstream f(p.dict_file.c_str());
-  if (!f) {
-    err = "字典文件打不开: " + p.dict_file;
+  if (!p.dict_file.empty()) {
+    std::ifstream f(p.dict_file.c_str());
+    if (!f) {
+      err = "字典文件打不开: " + p.dict_file;
+      return false;
+    }
+    std::string line;
+    while (std::getline(f, line)) {
+      while (!line.empty() && line[line.size() - 1] == '\r')
+        line.erase(line.size() - 1);
+      g_dict.push_back(line);  // 空行也占位,保证索引对齐
+    }
+  } else if (!LoadDictFromModel(g_rec, err)) {
     return false;
   }
-  std::string line;
-  while (std::getline(f, line)) {
-    while (!line.empty() && line[line.size() - 1] == '\r') line.erase(line.size() - 1);
-    g_dict.push_back(line);  // 空行也占位,保证索引对齐
-  }
   if (g_dict.empty()) {
-    err = "字典为空: " + p.dict_file;
+    err = "识别字典为空(没有字典 txt,且模型元数据里也没有内嵌字典)";
     return false;
   }
 
