@@ -80,7 +80,7 @@ static bool MakeSession(const std::string& path, OrtSession** out_s,
     return false;
   }
   ort->SetIntraOpNumThreads(opt, 4);
-  ort->SetOptimizationLevel(opt, ORT_ENABLE_ALL);
+  // 图优化级别默认已是最高(ORT_ENABLE_ALL),无需再设置
   st = ort->CreateSession(g_env, path.c_str(), opt, out_s);
   ort->ReleaseSessionOptions(opt);
   if (st) {
