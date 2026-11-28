@@ -32,6 +32,7 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <iostream>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -63,7 +64,7 @@ const float kClsThresh = 0.9f;    // 方向分类置信度阈值
 void SetErr(const OrtStatus* st, std::string& err, const std::string& what) {
   if (st) {
     err = what + ": " + ort->GetErrorMessage(st);
-    ort->ReleaseStatus(st);
+    ort->ReleaseStatus(const_cast<OrtStatus*>(st));
   }
 }
 
@@ -79,7 +80,7 @@ static bool MakeSession(const std::string& path, OrtSession** out_s,
     return false;
   }
   ort->SetIntraOpNumThreads(opt, 4);
-  ort->SetGraphOptimizationLevel(opt, ORT_ENABLE_ALL);
+  ort->SetOptimizationLevel(opt, ORT_ENABLE_ALL);
   st = ort->CreateSession(g_env, path.c_str(), opt, out_s);
   ort->ReleaseSessionOptions(opt);
   if (st) {
@@ -96,8 +97,8 @@ static bool MakeSession(const std::string& path, OrtSession** out_s,
     return false;
   }
   bool ok = true;
-  st = ort->SessionGetInputName(*out_s, al, &a);
-  if (!st) st = ort->SessionGetOutputName(*out_s, al, &b);
+  st = ort->SessionGetInputName(*out_s, 0, al, &a);
+  if (!st) st = ort->SessionGetOutputName(*out_s, 0, al, &b);
   if (st) {
     SetErr(st, err, "读取模型输入输出名失败");
     ok = false;
@@ -217,11 +218,11 @@ static float BoxScore(const cv::Mat& pmap, const cv::Point2f pts[4]) {
                 cv::Rect(0, 0, pmap.cols, pmap.rows);
   if (rc.width < 1 || rc.height < 1) return 0.0f;
   cv::Mat mask = cv::Mat::zeros(rc.height, rc.width, CV_8UC1);
-  cv::Point poly[4];
+  cv::Point poly2[4];
   for (int i = 0; i < 4; ++i)
-    poly[i] = cv::Point((int)lrint(pts[i].x) - rc.x,
-                        (int)lrint(pts[i].y) - rc.y);
-  const cv::Point* ppts[1] = {poly};
+    poly2[i] = cv::Point((int)lrint(pts[i].x) - rc.x,
+                         (int)lrint(pts[i].y) - rc.y);
+  const cv::Point* ppts[1] = {poly2};
   int npts[1] = {4};
   cv::fillPoly(mask, ppts, npts, 1, cv::Scalar(1));
   return (float)cv::mean(pmap(rc), mask)[0];
@@ -402,7 +403,7 @@ static std::string RecLine(const cv::Mat& crop, std::string& err) {
 // 新版 RapidOCR 的 rec onnx 把字典内嵌在模型元数据里(key: dict)
 static bool LoadDictFromModel(OrtSession* rec, std::string& err) {
   OrtModelMetadata* meta = nullptr;
-  const OrtStatus* st = ort->GetModelMetadata(rec, &meta);
+  const OrtStatus* st = ort->SessionGetModelMetadata(rec, &meta);
   if (st) {
     SetErr(st, err, "读取 rec 模型元数据失败");
     return false;
@@ -417,9 +418,9 @@ static bool LoadDictFromModel(OrtSession* rec, std::string& err) {
   char* v = nullptr;
   const char* keys[2] = {"dict", "characters"};
   for (int i = 0; i < 2 && v == nullptr; ++i) {
-    st = ort->LookupCustomMetadataMap(meta, al, keys[i], &v);
+    st = ort->ModelMetadataLookupCustomMetadataMap(meta, al, keys[i], &v);
     if (st) {  // key 不存在等情况,继续试下一个
-      ort->ReleaseStatus(st);
+      ort->ReleaseStatus(const_cast<OrtStatus*>(st));
       st = nullptr;
     }
   }
