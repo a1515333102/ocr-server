@@ -68,6 +68,13 @@ PYEOF
   curl -fsSL --connect-timeout 20 -o tmp_ort/ort.whl "$url" || return 1
   unzip -oq tmp_ort/ort.whl -d tmp_ort/pkg || return 1
   find tmp_ort/pkg -name 'libonnxruntime.so*' -exec cp {} lib/ \; || return 1
+  # wheel(zip)里存不了软链,只有带版本号的文件名;补一个 libonnxruntime.so 供链接用
+  ( cd lib
+    for f in libonnxruntime.so.*; do
+      [ -f "$f" ] || continue
+      [ -e libonnxruntime.so ] || ln -s "$f" libonnxruntime.so
+      break
+    done )
   hdrs "$V"
 }
 
