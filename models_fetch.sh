@@ -39,8 +39,8 @@ for V in 1.3.25 1.3.24 1.3.23 1.3.22 1.3.21 1.3.20 1.3.19 1.3.18 1.3.17 1.3.16; 
   cnt=$(find tmp_models/pkg -name '*.onnx' | wc -l)
   [ "$cnt" -ge 2 ] || continue
   find tmp_models/pkg -name '*.onnx' -exec cp {} models/ \;
-  # 字典 txt 只从模型目录拷(新版 RapidOCR 把字典内嵌进 onnx,可能没有 txt)
-  find tmp_models/pkg -path '*models*' -name '*.txt' -exec cp {} models/ \; 2>/dev/null || true
+  # 字典 txt 只从模型目录拷(注意不能写 *models*,会误匹配 tmp_models 这个临时目录名)
+  find tmp_models/pkg -path '*/models/*.txt' -exec cp {} models/ \; 2>/dev/null || true
   rm -rf tmp_models
   echo "== 模型就绪(models/):"
   ls models

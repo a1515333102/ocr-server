@@ -67,14 +67,29 @@ PYEOF
   [ -n "$url" ] || { echo "   $V 没有 manylinux2014/manylinux1 版 wheel"; return 1; }
   curl -fsSL --connect-timeout 20 -o tmp_ort/ort.whl "$url" || return 1
   unzip -oq tmp_ort/ort.whl -d tmp_ort/pkg || return 1
-  find tmp_ort/pkg -name 'libonnxruntime.so*' -exec cp {} lib/ \; || return 1
-  # wheel(zip)里存不了软链,只有带版本号的文件名;补一个 libonnxruntime.so 供链接用
-  ( cd lib
-    for f in libonnxruntime.so.*; do
-      [ -f "$f" ] || continue
-      [ -e libonnxruntime.so ] || ln -s "$f" libonnxruntime.so
-      break
-    done )
+  echo "   wheel 里的动态库:"
+  find tmp_ort/pkg -name '*.so*' -print | head
+  # 拷贝主库(排除 providers 等扩展)
+  find tmp_ort/pkg -name 'libonnxruntime*.so*' ! -name '*providers*' -exec cp {} lib/ \;
+  cd lib
+  # wheel(zip)里存不了软链,文件通常带版本号;无论何种命名,保证产出 libonnxruntime.so
+  target=""
+  for f in libonnxruntime.so libonnxruntime.so.*; do
+    [ -e "$f" ] || continue
+    target="$f"
+    break
+  done
+  if [ -z "$target" ]; then
+    echo "!! wheel 里没找到 libonnxruntime 动态库,完整文件清单:"
+    find "../tmp_ort/pkg" -type f | head -20
+    cd ..
+    return 1
+  fi
+  [ -e libonnxruntime.so ] || ln -s "$target" libonnxruntime.so
+  echo "   链接库: $target -> libonnxruntime.so"
+  cd ..
+  ls -l lib/
+  [ -e lib/libonnxruntime.so ] || return 1
   hdrs "$V"
 }
 
