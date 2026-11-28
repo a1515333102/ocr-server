@@ -1,0 +1,20 @@
+// paddle_ocr.h — PaddleOCR(PP-OCRv4)ONNX 推理引擎接口
+#pragma once
+#include <string>
+#include <vector>
+
+struct OcrParams {
+  std::string det_model;       // 文本检测模型 onnx(如 ch_PP-OCRv4_det_infer.onnx)
+  std::string cls_model;       // 方向分类模型 onnx(可留空,跳过方向矫正)
+  std::string rec_model;       // 文本识别模型 onnx(如 ch_PP-OCRv4_rec_infer.onnx)
+  std::string dict_file;       // 识别字典 ppocr_keys_v1.txt
+  int det_limit_side = 960;    // 检测前图片最长边缩放上限(越大越准越慢)
+};
+
+// 初始化(加载模型 + 字典),失败返回 false 并填 err
+bool PaddleOcrInit(const OcrParams& p, std::string& err);
+
+// 识别一张图片(任意常见格式字节),返回按行拼接的文字(UTF-8,多行以 \n 分隔)
+std::string PaddleOcrRun(const std::vector<unsigned char>& img_bytes, std::string& err);
+
+bool PaddleOcrReady();
