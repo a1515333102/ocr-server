@@ -38,17 +38,17 @@ jobs:
         with:
           context: .
           load: true
-          tags: ghcr.io/${{ steps.repo.outputs.name }}/ocr-server:ci
+          tags: ghcr.io/${{ steps.repo.outputs.name }}:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
       - name: 容器内自检
-        run: docker run --rm ghcr.io/${{ steps.repo.outputs.name }}/ocr-server:ci --selftest
+        run: docker run --rm ghcr.io/${{ steps.repo.outputs.name }}:ci --selftest
 
       # 提取纯 Linux 产物(二进制 + 运行库 + 模型),免装 Docker 直接部署
       - name: 提取产物
         run: |
-          docker create --name extract ghcr.io/${{ steps.repo.outputs.name }}/ocr-server:ci
+          docker create --name extract ghcr.io/${{ steps.repo.outputs.name }}:ci
           mkdir -p out
           docker cp extract:/app/. out/
           docker rm extract
@@ -66,8 +66,8 @@ jobs:
           context: .
           push: true
           tags: |
-            ghcr.io/${{ steps.repo.outputs.name }}/ocr-server:latest
-            ghcr.io/${{ steps.repo.outputs.name }}/ocr-server:${{ github.ref_name }}
+            ghcr.io/${{ steps.repo.outputs.name }}:latest
+            ghcr.io/${{ steps.repo.outputs.name }}:${{ github.ref_name }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
