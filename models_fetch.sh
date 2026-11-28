@@ -43,21 +43,37 @@ for V in 1.3.25 1.3.24 1.3.23 1.3.22 1.3.21 1.3.20 1.3.19 1.3.18 1.3.17 1.3.16; 
   find tmp_models/pkg -path '*/models/*.txt' -exec cp {} models/ \; 2>/dev/null || true
   rm -rf tmp_models
 
-  # 新版 RapidOCR 的 wheel 不再附带字典 txt,从 PaddleOCR 官方仓库补齐
-  # (CI 可直连 github;国内裸机走 jsdelivr CDN)
+  # 新版 RapidOCR 的 wheel 不附带字典;多源补齐:
+  # 1) paddleocr 官方 PyPI 包(内含 ppocr_keys_v1.txt,PyPI 通道最稳)
+  # 2) gitee / jsdelivr / github raw
   if ! ls models/*keys*.txt >/dev/null 2>&1; then
     echo "== 补齐识别字典 ppocr_keys_v1.txt =="
+    mkdir -p tmp_models
+    DURL=$(curl -fsSL --connect-timeout 20 "https://pypi.org/pypi/paddleocr/2.7.0.3/json" | grep -oE '"url":"https://files\.pythonhosted\.org[^"]*\.whl"' | head -1 | cut -d'"' -f4 || true)
+    if [ -n "$DURL" ]; then
+      echo "   paddleocr 官方包: $DURL"
+      if curl -fsSL --connect-timeout 30 -o tmp_models/paddleocr.whl "$DURL"; then
+        unzip -oq tmp_models/paddleocr.whl -d tmp_models/po || true
+        DICTF=$(find tmp_models/po -name 'ppocr_keys_v1.txt' | head -1)
+        if [ -n "$DICTF" ]; then
+          cp "$DICTF" models/ppocr_keys_v1.txt
+          echo "   字典来自 paddleocr 官方包"
+        fi
+      fi
+    fi
     for u in \
+      "https://gitee.com/paddlepaddle/PaddleOCR/raw/main/ppocr/utils/dict/ppocr_keys_v1.txt" \
       "https://cdn.jsdelivr.net/gh/PaddlePaddle/PaddleOCR@main/ppocr/utils/dict/ppocr_keys_v1.txt" \
-      "https://raw.githubusercontent.com/PaddlePaddle/PaddleOCR/main/ppocr/utils/dict/ppocr_keys_v1.txt" \
-      "https://raw.githubusercontent.com/PaddlePaddle/PaddleOCR/release-2.7/ppocr/utils/dict/ppocr_keys_v1.txt"; do
+      "https://raw.githubusercontent.com/PaddlePaddle/PaddleOCR/main/ppocr/utils/dict/ppocr_keys_v1.txt"; do
+      ls models/*keys*.txt >/dev/null 2>&1 && break
       echo "   $u"
       curl -fsSL --connect-timeout 20 -o models/ppocr_keys_v1.txt "$u" || continue
-      L=$(grep -c '' models/ppocr_keys_v1.txt || echo 0)
-      [ "$L" -gt 1000 ] && { echo "   字典就绪($L 行)"; break; }
+      L=$(wc -l < models/ppocr_keys_v1.txt)
+      if [ "$L" -gt 1000 ]; then echo "   字典就绪($L 行)"; break; fi
       echo "   内容异常($L 行),换下一个源"
     done
-    ls models/*keys*.txt >/dev/null 2>&1 || echo "   (未拿到字典,服务端将尝试模型内嵌字典)"
+    rm -rf tmp_models
+    ls models/*keys*.txt >/dev/null 2>&1 || echo "   (未拿到字典,服务端将枚举模型内嵌字典)"
   fi
   echo "== 模型就绪(models/):"
   ls models

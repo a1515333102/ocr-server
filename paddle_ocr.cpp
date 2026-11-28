@@ -405,7 +405,8 @@ static std::string RecLine(const cv::Mat& crop, std::string& err) {
   return CtcDecode(out.data(), (int)oshape[1], (int)oshape[2]);
 }
 
-// 新版 RapidOCR 的 rec onnx 把字典内嵌在模型元数据里(key: dict)
+// 字典兜底:枚举 rec 模型元数据的全部自定义键,把值超长(>4000 字符)的当作字典
+// (不同转换工具内嵌字典的键名不同,但字典一定是超长文本,无需猜键名)
 static bool LoadDictFromModel(OrtSession* rec, std::string& err) {
   OrtModelMetadata* meta = nullptr;
   const OrtStatus* st = ort->SessionGetModelMetadata(rec, &meta);
@@ -420,19 +421,47 @@ static bool LoadDictFromModel(OrtSession* rec, std::string& err) {
     ort->ReleaseModelMetadata(meta);
     return false;
   }
-  char* v = nullptr;
-  const char* keys[2] = {"dict", "characters"};
-  for (int i = 0; i < 2 && v == nullptr; ++i) {
+
+  char** keys = nullptr;
+  int64_t key_count = 0;
+  st = ort->ModelMetadataGetCustomMetadataMapKeys(meta, al, &keys, &key_count);
+  if (st) {
+    ort->ReleaseStatus(const_cast<OrtStatus*>(st));
+    st = nullptr;
+    key_count = 0;
+  }
+  if (key_count <= 0) {
+    std::cerr << "[dict] 模型元数据里没有任何自定义键" << std::endl;
+  } else {
+    std::cerr << "[dict] 模型元数据自定义键(" << key_count << " 个):";
+    for (int64_t i = 0; i < key_count; ++i)
+      std::cerr << " " << (keys[i] ? keys[i] : "?");
+    std::cerr << std::endl;
+  }
+
+  std::string content;
+  for (int64_t i = 0; i < key_count && content.empty(); ++i) {
+    if (!keys[i]) continue;
+    char* v = nullptr;
     st = ort->ModelMetadataLookupCustomMetadataMap(meta, al, keys[i], &v);
-    if (st) {  // key 不存在等情况,继续试下一个
+    if (st) {
       ort->ReleaseStatus(const_cast<OrtStatus*>(st));
       st = nullptr;
+      continue;
+    }
+    if (v) {
+      size_t len = strlen(v);
+      if (len > 4000) {  // 字典一定是超长文本(6623 个字符 ≈ 20KB)
+        content.assign(v, len);
+        std::cerr << "[dict] 采用键: " << keys[i] << "(长度 " << len << ")"
+                  << std::endl;
+      }
+      al->Free(al, v);
     }
   }
-  std::string content;
-  if (v) {
-    content = v;
-    al->Free(al, v);
+  if (keys) {
+    for (int64_t i = 0; i < key_count; ++i) al->Free(al, keys[i]);
+    al->Free(al, keys);
   }
   ort->ReleaseAllocator(al);
   ort->ReleaseModelMetadata(meta);
