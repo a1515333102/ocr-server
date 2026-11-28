@@ -58,6 +58,7 @@ echo "OpenCV: $(pkg-config --modversion $OCV)"
 
 g++ -std=c++11 -O2 -Wall -pthread -o ocr-server main.cpp paddle_ocr.cpp \
     $(pkg-config --cflags $OCV) -Iinclude \
+    -Wl,--as-needed \
     $(pkg-config --libs $OCV) \
     -Llib -lonnxruntime -lcurl \
     -Wl,-rpath,'$ORIGIN/lib'
