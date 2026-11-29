@@ -279,7 +279,8 @@ static void DetPreprocess(const cv::Mat& img, cv::Mat& out) {
 // 两者之间做过缩放(ratio + 32 对齐),框坐标必须换算回原图才能裁对位置
 static void DetPost(const cv::Mat& img, const float* prob, int H, int W,
                     std::vector<cv::Mat>& crops,
-                    std::vector<cv::Rect>* rects = NULL) {
+                    std::vector<cv::Rect>* rects = NULL,
+                    int* merged_out = NULL) {
   const float sx = (float)img.cols / (float)std::max(W, 1);
   const float sy = (float)img.rows / (float)std::max(H, 1);
   cv::Mat pmap(H, W, CV_32F, (void*)prob);
@@ -347,6 +348,43 @@ static void DetPost(const cv::Mat& img, const float* prob, int H, int W,
     }
   }
 
+  // 同一行的碎片合并:游戏 UI 的名字/等级条常被描边、发光、渐变切成两三截,
+  // 例如 "Lv.70 欧皇是一枝花" 会被检成 "Lv.70 欧皇是—" + "枝花" 两个框,
+  // 分别识别再拼起来就会得到 "Lv.70欧皇是— 枝花" 这种半截结果。
+  // 规则:两个横排框在同一基线上、行高相近、水平间隔不到一个行高 → 并成一个框,
+  // 让识别模型一次读完。竖排/旋转框(高 > 宽)不参与合并,避免把两列竖排并成一行。
+  int merged = 0;
+  for (bool again = true; again;) {
+    again = false;
+    for (size_t i = 0; i < lines.size() && !again; ++i) {
+      for (size_t j = i + 1; j < lines.size(); ++j) {
+        const cv::Rect& a = lines[i].rect;
+        const cv::Rect& b = lines[j].rect;
+        if (a.width < a.height * 1.2f || b.width < b.height * 1.2f) continue;
+        const int h = std::max(a.height, b.height);
+        if (std::min(a.height, b.height) < h * 0.6f) continue;
+        const float cya = a.y + a.height * 0.5f;
+        const float cyb = b.y + b.height * 0.5f;
+        if (std::fabs(cya - cyb) > h * 0.45f) continue;
+        const int gap = std::max(a.x, b.x) -
+                        std::min(a.x + a.width, b.x + b.width);
+        if (gap > h * 0.8f) continue;
+        const cv::Rect u = a | b;  // 并集
+        const double amax = std::max((double)a.area(), (double)b.area());
+        if ((double)u.area() > 4.0 * amax) continue;  // 并出来太方,肯定不是一行
+        cv::Mat nc = img(u).clone();
+        if (nc.empty()) continue;
+        lines[i].rect = u;
+        lines[i].crop = nc;
+        lines[i].origin = cv::Point2f((float)u.x, (float)u.y);
+        lines.erase(lines.begin() + (long)j);
+        ++merged;
+        again = true;
+        break;
+      }
+    }
+  }
+
   // 按阅读顺序排(先上后下,同行的先左后右)
   std::sort(lines.begin(), lines.end(), [](const DetLine& a, const DetLine& b) {
     if (std::fabs(a.origin.y - b.origin.y) > 10.0f)
@@ -355,6 +393,7 @@ static void DetPost(const cv::Mat& img, const float* prob, int H, int W,
   });
   crops.clear();
   if (rects) rects->clear();
+  if (merged_out) *merged_out = merged;
   for (size_t i = 0; i < lines.size(); ++i) {
     crops.push_back(lines[i].crop);
     if (rects) rects->push_back(lines[i].rect);
@@ -760,8 +799,9 @@ std::string PaddleOcrRun(const std::vector<unsigned char>& bytes,
 
   std::vector<cv::Mat> crops;
   std::vector<cv::Rect> rects;
+  int merged = 0;
   DetPost(work, prob.data(), (int)pshape[2], (int)pshape[3], crops,
-          lines ? &rects : NULL);
+          lines ? &rects : NULL, &merged);
   if (crops.empty()) {
     if (stats) {
       stats->assign("size=");
@@ -833,6 +873,7 @@ std::string PaddleOcrRun(const std::vector<unsigned char>& bytes,
     }
     *stats += hashbuf;
     *stats += " boxes=" + std::to_string(crops.size());
+    if (merged > 0) *stats += " merge=" + std::to_string(merged);
     *stats += " kept=" + std::to_string(kept);
     char buf[32];
     snprintf(buf, sizeof(buf), " avg=%.2f", kept ? score_sum / kept : 0.0);
