@@ -56,6 +56,10 @@ jobs:
           png=$(docker run --rm -v "$PWD/testassets:/t:ro" $IMG --ocr-file=/t/ocr_smoke.png 2>/dev/null)
           echo "PNG  -> $png"
           echo "$png" | grep -q "识别回归测试" || { echo "!! PNG 识别回归失败"; exit 1; }
+          # 名字条被描边切成两截:合并后应能整行读出 "欧皇是一枝花"
+          lv=$(docker run --rm -v "$PWD/testassets:/t:ro" $IMG --ocr-file=/t/lv_name.jpg 2>/dev/null)
+          echo "LV   -> $lv"
+          echo "$lv" | grep -q "欧皇是一枝花" || { echo "!! 同行碎片合并回归失败"; exit 1; }
 
       # 提取纯 Linux 产物(二进制 + 运行库 + 模型),免装 Docker 直接部署
       - name: 提取产物
