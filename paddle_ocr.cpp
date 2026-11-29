@@ -589,15 +589,17 @@ std::string PaddleOcrRun(const std::vector<unsigned char>& bytes,
   DetPost(img, prob.data(), (int)pshape[2], (int)pshape[3], crops);
   if (crops.empty()) return "";  // 没检测到文字 → 空
 
-  // cls + rec,按行拼接
+  // cls + rec;所有文本块合并为一行(空行丢弃、块间用空格分隔),不返回换行符
   std::string text;
   for (size_t i = 0; i < crops.size(); ++i) {
     if (ClsIsUpsideDown(crops[i])) cv::flip(crops[i], crops[i], -1);
     std::string one = RecLine(crops[i], err);
     if (!err.empty()) return "";
-    text += one + "\n";
+    size_t b = one.find_first_not_of(" \t");
+    if (b == std::string::npos) continue;
+    size_t e = one.find_last_not_of(" \t");
+    if (!text.empty()) text += " ";
+    text.append(one, b, e - b + 1);
   }
-  while (!text.empty() && text[text.size() - 1] == '\n')
-    text.erase(text.size() - 1);
   return text;
 }

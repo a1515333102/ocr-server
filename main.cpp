@@ -414,7 +414,8 @@ static void HandleConnection(int fd) {
 
     if (ok) {
       LogLine("OCR 成功 ms=" + std::to_string(ms) +
-              " text_len=" + std::to_string(text.size()) + " url=" + url);
+              " text_len=" + std::to_string(text.size()) + " url=" + url +
+              " 识别文本: " + text);
       SendRaw(fd, 200, "text/plain; charset=utf-8", text);
     } else {
       LogLine("OCR 失败(HTTP " + std::to_string(status) + ") " + errmsg +
