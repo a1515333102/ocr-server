@@ -615,6 +615,7 @@ static void PrintUsage() {
       << "  --det-side=N       检测前最长边缩放上限,默认 1288(越大越准越慢)\n"
       << "  --min-score=0.6    丢弃置信度低于该值的文本行(0-1,默认 0 不过滤)\n"
       << "  --upscale=1.5      小图放大倍数(默认 1 不放大;小字/低对比图可试 1.5)\n"
+      << "  --det-dump         打印检测阶段每个候选框的面积/置信度/丢弃原因(排查漏框)\n"
       << "  --verify-ssl       下载图片时校验 https 证书\n"
       << "  --selftest         自检(加载模型后退出)\n"
       << "  --ocr-file=图片    直接识别本地图片,打印文字后退出(排查/回归测试)\n"
@@ -669,6 +670,8 @@ int main(int argc, char** argv) {
       g_params.min_score = (float)atof(a.c_str() + 12);
       if (g_params.min_score < 0.0f) g_params.min_score = 0.0f;
       if (g_params.min_score > 1.0f) g_params.min_score = 1.0f;
+    } else if (a == "--det-dump") {
+      g_params.det_dump = true;  // 打印检测候选框(面积/置信度/是否丢弃)
     } else if (a == "--verify-ssl") {
       g_verify_ssl = true;
     } else if (a.rfind("--ocr-file=", 0) == 0) {

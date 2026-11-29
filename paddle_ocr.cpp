@@ -53,6 +53,7 @@ std::mutex g_mutex;
 int g_det_limit = 960;
 float g_min_score = 0.0f;  // 低于该置信度的文本行丢弃(0 = 不过滤)
 float g_upscale = 1.0f;    // 小图(最长边小于 det-side)放大倍数,1 = 不放大
+bool g_det_dump = false;   // 打印检测阶段候选框(排查漏框/串字用)
 int g_threads = 4;         // onnxruntime 线程数;server 大模型设成核数收益明显
 bool g_ready = false;
 
@@ -297,6 +298,7 @@ static void DetPost(const cv::Mat& img, const float* prob, int H, int W,
     cv::Rect rect;
   };
   std::vector<DetLine> lines;
+  int dump_id = 0;
   for (size_t i = 0; i < contours.size(); ++i) {
     const std::vector<cv::Point>& c = contours[i];
     if (c.size() < 4) continue;
@@ -305,7 +307,16 @@ static void DetPost(const cv::Mat& img, const float* prob, int H, int W,
     cv::RotatedRect rrect = cv::minAreaRect(c);
     cv::Point2f rp[4];
     rrect.points(rp);
-    if (BoxScore(pmap, rp) < kBoxThresh) continue;
+    const float sc = BoxScore(pmap, rp);
+    if (g_det_dump) {
+      // 坐标按原图尺度打印,方便和 debug 输出里的 x/y/w/h 对照
+      fprintf(stderr,
+              "[det] #%d 面积=%.0f 置信度=%.3f 中心=(%.0f,%.0f) 边长=%.0fx%.0f%s\n",
+              ++dump_id, cv::contourArea(c), sc, rrect.center.x * sx,
+              rrect.center.y * sy, rrect.size.width * sx,
+              rrect.size.height * sy, sc < kBoxThresh ? "  ← 丢弃:置信度不足" : "");
+    }
+    if (sc < kBoxThresh) continue;
 
     // unclip:按官方公式 d = area * ratio / perimeter 把框往外扩
     std::vector<cv::Point2f> rpoly(rp, rp + 4);
@@ -631,6 +642,7 @@ bool PaddleOcrInit(const OcrParams& p, std::string& err) {
   g_det_limit = p.det_limit_side;
   g_min_score = p.min_score;
   g_upscale = p.upscale;
+  g_det_dump = p.det_dump;
   g_threads = p.threads > 0 ? p.threads : 4;
 
   ort = OrtGetApiBase()->GetApi(ORT_API_VERSION);

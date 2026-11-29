@@ -57,7 +57,7 @@ jobs:
           echo "PNG  -> $png"
           echo "$png" | grep -q "识别回归测试" || { echo "!! PNG 识别回归失败"; exit 1; }
           # 名字条被描边切成两截:合并后应能整行读出 "欧皇是一枝花"
-          lv=$(docker run --rm -v "$PWD/testassets:/t:ro" $IMG --ocr-file=/t/lv_name.jpg 2>/dev/null)
+          lv=$(docker run --rm -v "$PWD/testassets:/t:ro" $IMG --ocr-file=/t/lv_name.jpg --det-dump 2>&1 | grep -v "INFO:0")
           echo "LV   -> $lv"
           echo "$lv" | grep -q "欧皇是一枝花" || { echo "!! 同行碎片合并回归失败"; exit 1; }
 
