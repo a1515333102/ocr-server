@@ -16,9 +16,18 @@ struct OcrParams {
 // 初始化(加载模型 + 字典),失败返回 false 并填 err
 bool PaddleOcrInit(const OcrParams& p, std::string& err);
 
+// 单行结果(调试用:可看出哪个框出问题、置信度多少)
+struct OcrLine {
+  int x = 0, y = 0, w = 0, h = 0;  // 原图坐标下的外接矩形
+  float score = 0.0f;              // 识别置信度
+  std::string text;
+};
+
 // 识别一张图片(任意常见格式字节);所有文本块按阅读顺序用空格合并为一行的 UTF-8 文本
 // stats 非空时写入本次诊断信息(原图尺寸/是否放大/检测到的文本框数),便于排查空结果
+// lines 非空时逐行写入框坐标/置信度/文本
 std::string PaddleOcrRun(const std::vector<unsigned char>& img_bytes,
-                         std::string& err, std::string* stats = nullptr);
+                         std::string& err, std::string* stats = nullptr,
+                         std::vector<OcrLine>* lines = nullptr);
 
 bool PaddleOcrReady();

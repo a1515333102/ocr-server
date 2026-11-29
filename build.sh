@@ -58,7 +58,7 @@ echo "OpenCV: $(pkg-config --modversion $OCV)"
 
 # 显式只链实际使用的三个 OpenCV 模块(避免 pkg-config 全量列表引入 contrib 依赖;
 # core/imgproc/imgcodecs 在 opencv-core 运行库中均有)
-g++ -std=c++11 -O2 -Wall -pthread -o ocr-server main.cpp paddle_ocr.cpp \
+g++ -std=c++11 -O2 -Wall -pthread -o ocr-server main.cpp paddle_ocr.cpp gif_decode.cpp \
     $(pkg-config --cflags $OCV) -Iinclude \
     -Wl,--as-needed \
     -lopencv_core -lopencv_imgproc -lopencv_imgcodecs \

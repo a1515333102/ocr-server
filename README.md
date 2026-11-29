@@ -99,7 +99,24 @@ curl -X POST 'http://127.0.0.1:8080/ocr' \
 
 每次识别都会打印到服务日志(docker logs 可见),包含耗时、图片地址和完整识别文本。
 
-图片大小上限 20MB;下载超时 30 秒;jpg/png/bmp 必有支持,webp/gif/heic 取决于系统 OpenCV 是否编译了对应解码器(报错信息里会写清实际格式)。
+图片大小上限 20MB;下载超时 30 秒;jpg/png/bmp 必有支持;**gif 由程序自带解码器兜底(只取第一帧)**,不依赖系统 OpenCV 是否编译了 GIF;webp/heic 取决于系统 OpenCV 是否编译了对应解码器(报错信息里会写清实际格式)。
+
+### 排查用:拿每一行的框和置信度(debug)
+
+同一个接口,body 里加 `"debug":1`,返回 JSON 而不是纯文本:
+
+```bash
+curl -X POST http://127.0.0.1:8080/ocr -H 'Content-Type: application/json' \
+  -d '{"url":"https://.../a.jpg","debug":1}'
+```
+
+```json
+{"code":0,"ms":812,"text":"道具兑换 确认 取消",
+ "stats":"size=500x498 hash=8f2a1c0d3b4e5f60 boxes=4 kept=4 avg=0.95",
+ "lines":[{"x":61,"y":120,"w":180,"h":24,"s":0.972,"t":"道具兑换"}]}
+```
+
+`lines` 每项是**原图坐标**下的框、置信度和该框文字。哪一行漏了/读错,一眼能看出是"根本没框到"还是"框到了但读错"。日志里的 `hash=` 是输入字节指纹,用来确认服务器拿到的图和本地复现的是不是同一份。
 
 ### Python 调用示例
 
@@ -150,7 +167,8 @@ location /api/ocr {
 ```
 ./ocr-server [端口] [--port=8080] [--host=0.0.0.0] [--det-side=1288]
              [--min-score=0.6] [--model=server] [--models=目录] [--threads=4]
-             [--det=模型] [--rec=模型] [--cls=模型] [--dict=字典] [--selftest]
+             [--det=模型] [--rec=模型] [--cls=模型] [--dict=字典]
+             [--selftest] [--ocr-file=图片]
 ```
 
 - 模型路径默认从**当前目录的 models/** 自动扫描(文件名含 det/rec/cls/.txt 即可),换模型只要替换文件
@@ -158,6 +176,7 @@ location /api/ocr {
 - `--min-score`:文本行置信度下限(0~1),低于它的行丢弃,默认 0 不过滤;花背景/表情包/噪声图建议 0.6
 - `--model=server`:改用 `models/server/` 下的 server 版大模型(见下节)
 - `--models=目录`:自定义模型扫描目录;`--threads=N`:推理线程数,默认 4
+- `--ocr-file=图片`:不起服务,直接识别本地一张图,打印文字后退出(排查/回归测试用)
 - `--selftest`:只加载模型验证环境,不启动服务
 
 ### 换成 server 版模型(精度优先,慢很多)
@@ -205,6 +224,13 @@ ldd lib/libonnxruntime.so | grep 'not found'   # 检查依赖
 **内存占用**:mobile 版常驻约 300MB(模型加载后);server 版约 1.5GB,小内存服务器(1G/2G)别开 server 版。小内存机器建议加 swap。
 
 **想换更新/其他模型**:只要名字里带 det/rec/cls 的 PP-OCR 系列 onnx(RapidOCR 转换版都行),放 models/ 重启即可;rec 模型要配套对应字典 txt。
+
+**GIF / 动图报"图片解码失败: 格式=gif"**:旧版本依赖系统 OpenCV,而 Rocky/CentOS 的 `opencv-imgcodecs` 编译时关掉了 GIF,`cv::imdecode` 对 GIF89a 直接返回空。现在程序自带一个极简 GIF 解码器(取第一帧、支持透明/交错/局部调色板),重编译后自动生效,日志里会多一个 `(gif首帧)` 标记。多帧动图只认第一帧,不再报 500。
+
+**同一张图,服务器和本机结果不一样**:先用 `"debug":1` 拿服务器上的 `lines`(框坐标+置信度),再在本机 `./ocr-server --ocr-file=同一张图` 跑一遍对比。两种情况:
+- 服务器**少了一个框** → 检测阶段没框到(通常是字太小/对比度低),调 `--det-side` 或放大原图;
+- 服务器有框但文字不同 → 识别阶段问题,看该框的 `s`(置信度)是否偏低。
+两边的 `hash=` 必须一致,不一致说明下载到的不是同一份字节(QQ CDN 的 rkey 过期会返回错误页,或图被转码)。
 
 **准确率不够怎么办(按性价比排序)**:
 1. **先确认线上跑的是最新二进制**。旧版有个"检测框坐标不换算回原图"的 bug:只要图片宽高不是 32 的倍数(几乎每张图都是),框就会整体偏移几个像素,表现为**整段串字**——"确认"→"确铁"、"取消"→"收清"、"请勿恶意同时"→"请方息息同的"。`ls -l ocr-server` 看编译时间,或改完代码后 `bash build.sh && systemctl restart ocr-server`。

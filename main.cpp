@@ -29,10 +29,13 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <string>
 #include <thread>
 #include <vector>
@@ -394,6 +397,50 @@ static void SendRaw(int fd, int status, const char* ctype,
   }
 }
 
+// 调试响应里的 JSON 转义(识别文本可能含引号/反斜杠/换行)
+static std::string JsonEscape(const std::string& s) {
+  std::string o;
+  o.reserve(s.size() + 8);
+  for (size_t i = 0; i < s.size(); ++i) {
+    unsigned char c = (unsigned char)s[i];
+    switch (c) {
+      case '"': o += "\\\""; break;
+      case '\\': o += "\\\\"; break;
+      case '\n': o += "\\n"; break;
+      case '\r': o += "\\r"; break;
+      case '\t': o += "\\t"; break;
+      default:
+        if (c < 0x20) {
+          char b[8];
+          snprintf(b, sizeof(b), "\\u%04x", (int)c);
+          o += b;
+        } else {
+          o += (char)c;
+        }
+    }
+  }
+  return o;
+}
+
+// 请求体里 "debug": 1/true/"1" 都算开(用来返回逐行的框坐标和置信度)
+static bool JsonFlagOn(const std::string& body, const char* key) {
+  std::string pat = std::string("\"") + key + "\"";
+  size_t p = body.find(pat);
+  if (p == std::string::npos) return false;
+  p = body.find(':', p + pat.size());
+  if (p == std::string::npos) return false;
+  ++p;
+  while (p < body.size() && (body[p] == ' ' || body[p] == '\t')) ++p;
+  if (p >= body.size()) return false;
+  char c = body[p];
+  if (c == '1' || c == 't' || c == 'T') return true;
+  if (c == '"' && p + 1 < body.size()) {
+    char d = body[p + 1];
+    return d == '1' || d == 't' || d == 'T';
+  }
+  return false;
+}
+
 static void HandleConnection(int fd) {
   std::string method, path, query, body;
   if (!ReadRequest(fd, method, path, query, body)) return;
@@ -443,6 +490,8 @@ static void HandleConnection(int fd) {
     }
 
     std::string text;
+    const bool debug = JsonFlagOn(body, "debug");
+    std::vector<OcrLine> lines;
     if (ok) {
       std::vector<unsigned char> img;
       std::string ctype;
@@ -450,7 +499,7 @@ static void HandleConnection(int fd) {
         ok = false;
         status = 500;
       } else {
-        text = PaddleOcrRun(img, errmsg, &stats);
+        text = PaddleOcrRun(img, errmsg, &stats, debug ? &lines : NULL);
         if (!errmsg.empty()) {
           ok = false;
           status = 500;
@@ -469,7 +518,26 @@ static void HandleConnection(int fd) {
               " text_len=" + std::to_string(text.size()) +
               (stats.empty() ? "" : " " + stats) + " url=" + url +
               " 识别文本: " + text);
-      SendRaw(fd, 200, "text/plain; charset=utf-8", text);
+      if (debug) {
+        // {"code":0,"ms":..,"text":"..","stats":"..","lines":[{x,y,w,h,s,t}..]}
+        std::string js = "{\"code\":0,\"ms\":" + std::to_string(ms) +
+                         ",\"text\":\"" + JsonEscape(text) +
+                         "\",\"stats\":\"" + JsonEscape(stats) + "\",\"lines\":[";
+        for (size_t i = 0; i < lines.size(); ++i) {
+          if (i) js += ",";
+          char sb[32];
+          snprintf(sb, sizeof(sb), "%.3f", lines[i].score);
+          js += "{\"x\":" + std::to_string(lines[i].x) +
+                ",\"y\":" + std::to_string(lines[i].y) +
+                ",\"w\":" + std::to_string(lines[i].w) +
+                ",\"h\":" + std::to_string(lines[i].h) + ",\"s\":" + sb +
+                ",\"t\":\"" + JsonEscape(lines[i].text) + "\"}";
+        }
+        js += "]}";
+        SendRaw(fd, 200, "application/json; charset=utf-8", js);
+      } else {
+        SendRaw(fd, 200, "text/plain; charset=utf-8", text);
+      }
     } else {
       LogLine("OCR 失败(HTTP " + std::to_string(status) + ") " + errmsg +
               " url=" + url);
@@ -548,10 +616,12 @@ static void PrintUsage() {
       << "  --min-score=0.6    丢弃置信度低于该值的文本行(0-1,默认 0 不过滤)\n"
       << "  --verify-ssl       下载图片时校验 https 证书\n"
       << "  --selftest         自检(加载模型后退出)\n"
+      << "  --ocr-file=图片    直接识别本地图片,打印文字后退出(排查/回归测试)\n"
       << "\n"
       << "接口:\n"
       << "  POST /ocr   body: {\"url\":\"https://.../a.jpg\"}\n"
       << "  POST /      不带路径直接 POST 根路径也可以,body 同上\n"
+      << "  POST /ocr   body 加 \"debug\":1 时返回 JSON,含每行框坐标/置信度\n"
       << "  GET  /ocr?url=https://.../a.jpg\n"
       << "  GET  /ping\n"
       << "\n"
@@ -562,6 +632,7 @@ static void PrintUsage() {
 int main(int argc, char** argv) {
   int port = 8080;
   std::string host = "0.0.0.0";
+  std::string ocr_file;
   bool selftest = false;
 
   for (int i = 1; i < argc; ++i) {
@@ -595,6 +666,8 @@ int main(int argc, char** argv) {
       if (g_params.min_score > 1.0f) g_params.min_score = 1.0f;
     } else if (a == "--verify-ssl") {
       g_verify_ssl = true;
+    } else if (a.rfind("--ocr-file=", 0) == 0) {
+      ocr_file = a.c_str() + 11;  // 本地图片路径:直接识别后退出(排查/压测用)
     } else if (a == "--selftest") {
       selftest = true;
     } else if (a == "-h" || a == "--help") {
@@ -631,6 +704,32 @@ int main(int argc, char** argv) {
     LogLine("  rec: " + g_params.rec_model +
             (g_params.cls_model.empty() ? "  cls: (无)" : "  cls: " + g_params.cls_model));
     LogLine("  dict: " + g_params.dict_file);
+    return 0;
+  }
+
+  // 本地图片直接识别(CI 回归测试 / 线上排查同一张图用)
+  if (!ocr_file.empty()) {
+    std::ifstream f(ocr_file.c_str(), std::ios::binary);
+    if (!f) {
+      std::cerr << "打不开文件: " << ocr_file << "\n";
+      return 1;
+    }
+    std::vector<unsigned char> buf((std::istreambuf_iterator<char>(f)),
+                                   std::istreambuf_iterator<char>());
+    std::string e, st;
+    std::vector<OcrLine> ls;
+    std::string t = PaddleOcrRun(buf, e, &st, &ls);
+    if (!e.empty()) {
+      std::cerr << "识别失败: " << e << "\n";
+      return 1;
+    }
+    for (size_t i = 0; i < ls.size(); ++i) {
+      std::cerr << "  box(" << ls[i].x << "," << ls[i].y << " " << ls[i].w << "x"
+                << ls[i].h << ") score=" << ls[i].score << "  " << ls[i].text
+                << "\n";
+    }
+    std::cerr << "  stats: " << st << "\n";
+    std::cout << t << "\n";
     return 0;
   }
 

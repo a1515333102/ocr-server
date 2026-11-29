@@ -12,6 +12,7 @@
 // ============================================================
 
 #include "paddle_ocr.h"
+#include "gif_decode.h"
 
 #include <onnxruntime_c_api.h>
 
@@ -276,7 +277,8 @@ static void DetPreprocess(const cv::Mat& img, cv::Mat& out) {
 // 注意:prob 与 W/H 是「检测输入图」的尺寸,而 img 是原图,
 // 两者之间做过缩放(ratio + 32 对齐),框坐标必须换算回原图才能裁对位置
 static void DetPost(const cv::Mat& img, const float* prob, int H, int W,
-                    std::vector<cv::Mat>& crops) {
+                    std::vector<cv::Mat>& crops,
+                    std::vector<cv::Rect>* rects = NULL) {
   const float sx = (float)img.cols / (float)std::max(W, 1);
   const float sy = (float)img.rows / (float)std::max(H, 1);
   cv::Mat pmap(H, W, CV_32F, (void*)prob);
@@ -287,7 +289,12 @@ static void DetPost(const cv::Mat& img, const float* prob, int H, int W,
   std::vector<std::vector<cv::Point> > contours;
   cv::findContours(bin8, contours, kFindContoursMode, kFindContoursMethod);
 
-  std::vector<std::pair<cv::Point2f, cv::Mat> > lines;  // (左上角点, 裁剪图)
+  struct DetLine {
+    cv::Point2f origin;
+    cv::Mat crop;
+    cv::Rect rect;
+  };
+  std::vector<DetLine> lines;
   for (size_t i = 0; i < contours.size(); ++i) {
     const std::vector<cv::Point>& c = contours[i];
     if (c.size() < 4) continue;
@@ -317,19 +324,40 @@ static void DetPost(const cv::Mat& img, const float* prob, int H, int W,
     OrderPoints(bp);
 
     cv::Mat crop = WarpCrop(img, bp);
-    if (!crop.empty()) lines.push_back(std::make_pair(bp[0], crop));
+    if (!crop.empty()) {
+      DetLine dl;
+      dl.origin = bp[0];
+      dl.crop = crop;
+      // 外接矩形裁到原图范围内(调试输出用)
+      int x0 = (int)std::floor(std::min(std::min(bp[0].x, bp[1].x),
+                                        std::min(bp[2].x, bp[3].x)));
+      int y0 = (int)std::floor(std::min(std::min(bp[0].y, bp[1].y),
+                                        std::min(bp[2].y, bp[3].y)));
+      int x1 = (int)std::ceil(std::max(std::max(bp[0].x, bp[1].x),
+                                       std::max(bp[2].x, bp[3].x)));
+      int y1 = (int)std::ceil(std::max(std::max(bp[0].y, bp[1].y),
+                                       std::max(bp[2].y, bp[3].y)));
+      x0 = std::max(0, std::min(x0, img.cols - 1));
+      y0 = std::max(0, std::min(y0, img.rows - 1));
+      x1 = std::max(x0 + 1, std::min(x1, img.cols));
+      y1 = std::max(y0 + 1, std::min(y1, img.rows));
+      dl.rect = cv::Rect(x0, y0, x1 - x0, y1 - y0);
+      lines.push_back(dl);
+    }
   }
 
   // 按阅读顺序排(先上后下,同行的先左后右)
-  std::sort(lines.begin(), lines.end(),
-            [](const std::pair<cv::Point2f, cv::Mat>& a,
-               const std::pair<cv::Point2f, cv::Mat>& b) {
-              if (std::fabs(a.first.y - b.first.y) > 10.0f)
-                return a.first.y < b.first.y;
-              return a.first.x < b.first.x;
-            });
+  std::sort(lines.begin(), lines.end(), [](const DetLine& a, const DetLine& b) {
+    if (std::fabs(a.origin.y - b.origin.y) > 10.0f)
+      return a.origin.y < b.origin.y;
+    return a.origin.x < b.origin.x;
+  });
   crops.clear();
-  for (size_t i = 0; i < lines.size(); ++i) crops.push_back(lines[i].second);
+  if (rects) rects->clear();
+  for (size_t i = 0; i < lines.size(); ++i) {
+    crops.push_back(lines[i].crop);
+    if (rects) rects->push_back(lines[i].rect);
+  }
 }
 
 // ---------------- 2. 方向分类 cls ----------------
@@ -618,18 +646,56 @@ bool PaddleOcrInit(const OcrParams& p, std::string& err) {
 bool PaddleOcrReady() { return g_ready; }
 
 std::string PaddleOcrRun(const std::vector<unsigned char>& bytes,
-                         std::string& err, std::string* stats) {
+                         std::string& err, std::string* stats,
+                         std::vector<OcrLine>* lines) {
   std::lock_guard<std::mutex> lock(g_mutex);
   err.clear();
   if (stats) stats->clear();
+  if (lines) lines->clear();
   if (!g_ready) {
     err = "OCR 未初始化";
     return "";
   }
 
+  // 输入字节指纹:用来确认"服务器拿到的图"和"本地复现用的图"是不是同一份
+  unsigned long long hash64 = 1469598103934665603ULL;
+  for (size_t i = 0; i < bytes.size(); ++i) {
+    hash64 ^= (unsigned long long)bytes[i];
+    hash64 *= 1099511628211ULL;
+  }
+  char hashbuf[40];
+  snprintf(hashbuf, sizeof(hashbuf), " hash=%016llx", hash64);
+
   cv::Mat img = cv::imdecode(
       cv::Mat(1, (int)bytes.size(), CV_8UC1, (void*)bytes.data()),
       kImreadColor);
+
+  // GIF 兜底:部分发行版(Rocky/CentOS 的 opencv-imgcodecs)编译时关掉了 GIF,
+  // cv::imdecode 对 GIF89a 只会返回空。这里用自带解码器取第一帧。
+  bool decoded_gif = false;
+  if (img.empty() && SniffFormat(bytes) == "gif") {
+    GifFrame gf;
+    std::string gerr;
+    if (GifDecodeFirstFrame(bytes.empty() ? NULL : bytes.data(), bytes.size(),
+                            gf, gerr)) {
+      // RGB → BGR(手工换通道,避免依赖各版本 OpenCV 的颜色常量)
+      img.create(gf.height, gf.width, CV_8UC3);
+      const size_t npix = (size_t)gf.width * (size_t)gf.height;
+      unsigned char* dst = img.data;
+      const unsigned char* src = &gf.rgb[0];
+      for (size_t i = 0; i < npix; ++i) {
+        dst[i * 3 + 0] = src[i * 3 + 2];
+        dst[i * 3 + 1] = src[i * 3 + 1];
+        dst[i * 3 + 2] = src[i * 3 + 0];
+      }
+      decoded_gif = true;
+    } else {
+      err = "GIF 解码失败: " + gerr + " 大小=" + std::to_string(bytes.size()) +
+            "B 头部=" + HexHead(bytes, 8);
+      return "";
+    }
+  }
+
   if (img.empty()) {
     // 这里只可能是「解不开」:要么字节根本不是图片(链接过期返回网页等),
     // 要么是当前 OpenCV 没编译该解码器(webp/gif/heic),把线索打全便于排查
@@ -679,13 +745,17 @@ std::string PaddleOcrRun(const std::vector<unsigned char>& bytes,
   }
 
   std::vector<cv::Mat> crops;
-  DetPost(work, prob.data(), (int)pshape[2], (int)pshape[3], crops);
+  std::vector<cv::Rect> rects;
+  DetPost(work, prob.data(), (int)pshape[2], (int)pshape[3], crops,
+          lines ? &rects : NULL);
   if (crops.empty()) {
     if (stats) {
       stats->assign("size=");
       *stats += std::to_string(img.cols);
       *stats += "x";
       *stats += std::to_string(img.rows);
+      if (decoded_gif) *stats += "(gif首帧)";
+      *stats += hashbuf;
       *stats += " boxes=0";
     }
     return "";  // 没检测到文字 → 空
@@ -728,14 +798,26 @@ std::string PaddleOcrRun(const std::vector<unsigned char>& bytes,
     text.append(best_text, b, e - b + 1);
     score_sum += best_score;
     ++kept;
+    if (lines && i < rects.size()) {
+      OcrLine ol;
+      ol.x = rects[i].x;
+      ol.y = rects[i].y;
+      ol.w = rects[i].width;
+      ol.h = rects[i].height;
+      ol.score = best_score;
+      ol.text = best_text.substr(b, e - b + 1);
+      lines->push_back(ol);
+    }
   }
 
   if (stats) {
     *stats = "size=" + std::to_string(img.cols) + "x" + std::to_string(img.rows);
+    if (decoded_gif) *stats += "(gif首帧)";
     if (work.cols != img.cols) {
       *stats += "(放大" + std::to_string(work.cols) + "x" +
                 std::to_string(work.rows) + ")";
     }
+    *stats += hashbuf;
     *stats += " boxes=" + std::to_string(crops.size());
     *stats += " kept=" + std::to_string(kept);
     char buf[32];

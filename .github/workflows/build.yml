@@ -45,6 +45,18 @@ jobs:
       - name: 容器内自检
         run: docker run --rm ghcr.io/${{ steps.repo.outputs.name }}:ci --selftest
 
+      # 用真实二进制跑本地图片:验证 OpenCV 解不到的 GIF 由自带解码器兜底
+      - name: 识别回归(GIF / PNG)
+        run: |
+          set -e
+          IMG=ghcr.io/${{ steps.repo.outputs.name }}:ci
+          gif=$(docker run --rm -v "$PWD/testassets:/t:ro" $IMG --ocr-file=/t/gif_text.gif 2>/dev/null)
+          echo "GIF  -> $gif"
+          echo "$gif" | grep -q "GIF解码测试通过" || { echo "!! GIF 解码回归失败"; exit 1; }
+          png=$(docker run --rm -v "$PWD/testassets:/t:ro" $IMG --ocr-file=/t/ocr_smoke.png 2>/dev/null)
+          echo "PNG  -> $png"
+          echo "$png" | grep -q "识别回归测试" || { echo "!! PNG 识别回归失败"; exit 1; }
+
       # 提取纯 Linux 产物(二进制 + 运行库 + 模型),免装 Docker 直接部署
       - name: 提取产物
         run: |
