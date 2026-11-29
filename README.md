@@ -166,7 +166,7 @@ location /api/ocr {
 
 ```
 ./ocr-server [端口] [--port=8080] [--host=0.0.0.0] [--det-side=1288]
-             [--min-score=0.6] [--model=server] [--models=目录] [--threads=4]
+             [--min-score=0.6] [--upscale=1.5] [--model=server] [--models=目录] [--threads=4]
              [--det=模型] [--rec=模型] [--cls=模型] [--dict=字典]
              [--selftest] [--ocr-file=图片]
 ```
@@ -174,6 +174,7 @@ location /api/ocr {
 - 模型路径默认从**当前目录的 models/** 自动扫描(文件名含 det/rec/cls/.txt 即可),换模型只要替换文件
 - `--det-side`:检测前图片最长边,默认 1288(小字表格友好);追求更快可设 960/768,小字多可设 1600/1920
 - `--min-score`:文本行置信度下限(0~1),低于它的行丢弃,默认 0 不过滤;花背景/表情包/噪声图建议 0.6
+- `--upscale`:小图放大倍数(默认 1 不放大)。最长边还不到 `--det-side` 的图会被放大后再检测,字太小/白字压高光的图可试 1.5;代价是慢 1.5~2 倍,对已清晰的图可能多出个别垃圾行
 - `--model=server`:改用 `models/server/` 下的 server 版大模型(见下节)
 - `--models=目录`:自定义模型扫描目录;`--threads=N`:推理线程数,默认 4
 - `--ocr-file=图片`:不起服务,直接识别本地一张图,打印文字后退出(排查/回归测试用)

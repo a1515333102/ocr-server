@@ -614,6 +614,7 @@ static void PrintUsage() {
       << "  --threads=N        推理线程数,默认 4(server 版建议设成 CPU 核数)\n"
       << "  --det-side=N       检测前最长边缩放上限,默认 1288(越大越准越慢)\n"
       << "  --min-score=0.6    丢弃置信度低于该值的文本行(0-1,默认 0 不过滤)\n"
+      << "  --upscale=1.5      小图放大倍数(默认 1 不放大;小字/低对比图可试 1.5)\n"
       << "  --verify-ssl       下载图片时校验 https 证书\n"
       << "  --selftest         自检(加载模型后退出)\n"
       << "  --ocr-file=图片    直接识别本地图片,打印文字后退出(排查/回归测试)\n"
@@ -660,6 +661,10 @@ int main(int argc, char** argv) {
       else g_models_dir = "models";
     } else if (a.rfind("--threads=", 0) == 0) {
       g_params.threads = atoi(a.c_str() + 10);
+    } else if (a.rfind("--upscale=", 0) == 0) {
+      g_params.upscale = (float)atof(a.c_str() + 10);
+      if (g_params.upscale < 1.0f) g_params.upscale = 1.0f;
+      if (g_params.upscale > 4.0f) g_params.upscale = 4.0f;
     } else if (a.rfind("--min-score=", 0) == 0) {
       g_params.min_score = (float)atof(a.c_str() + 12);
       if (g_params.min_score < 0.0f) g_params.min_score = 0.0f;
@@ -769,7 +774,8 @@ int main(int argc, char** argv) {
           (g_params.cls_model.empty() ? "" : " cls=" + g_params.cls_model));
   LogLine("参数 线程=" + std::to_string(g_params.threads) +
           " det-side=" + std::to_string(g_params.det_limit_side) +
-          " min-score=" + std::to_string(g_params.min_score));
+          " min-score=" + std::to_string(g_params.min_score) +
+          " upscale=" + std::to_string(g_params.upscale));
   if (g_params.det_model.find("server") != std::string::npos &&
       g_params.det_limit_side > 960)
     LogLine("提示: server 版检测模型建议配 --det-side=960(更强,960 约等于 mobile 1288 的检出),"

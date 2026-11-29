@@ -52,6 +52,7 @@ std::vector<std::string> g_dict;
 std::mutex g_mutex;
 int g_det_limit = 960;
 float g_min_score = 0.0f;  // 低于该置信度的文本行丢弃(0 = 不过滤)
+float g_upscale = 1.0f;    // 小图(最长边小于 det-side)放大倍数,1 = 不放大
 int g_threads = 4;         // onnxruntime 线程数;server 大模型设成核数收益明显
 bool g_ready = false;
 
@@ -590,6 +591,7 @@ bool PaddleOcrInit(const OcrParams& p, std::string& err) {
 
   g_det_limit = p.det_limit_side;
   g_min_score = p.min_score;
+  g_upscale = p.upscale;
   g_threads = p.threads > 0 ? p.threads : 4;
 
   ort = OrtGetApiBase()->GetApi(ORT_API_VERSION);
@@ -719,6 +721,18 @@ std::string PaddleOcrRun(const std::vector<unsigned char>& bytes,
     double f = std::min(kDetMaxUpscale, (double)kDetMinSide / (double)mx);
     if (f > 1.0) {
       cv::resize(img, work, cv::Size(), f, f, cv::INTER_CUBIC);
+    }
+  }
+
+  // --upscale=N:小图(最长边还不到 det-side)再放大一截。字太小、白字压在高光上
+  // 这类图,给检测器更多像素往往能把边角行救回来;默认 1.0 不放大,保持原行为
+  if (g_upscale > 1.0f) {
+    int mx2 = std::max(work.rows, work.cols);
+    if (mx2 > 0 && mx2 < g_det_limit) {
+      double f = (double)g_upscale;
+      double cap = (double)g_det_limit / (double)mx2;
+      if (f > cap) f = cap;
+      if (f > 1.0) cv::resize(work, work, cv::Size(), f, f, cv::INTER_CUBIC);
     }
   }
 
