@@ -355,6 +355,15 @@ static void DetPost(const cv::Mat& img, const float* prob, int H, int W,
       x1 = std::max(x0 + 1, std::min(x1, img.cols));
       y1 = std::max(y0 + 1, std::min(y1, img.rows));
       dl.rect = cv::Rect(x0, y0, x1 - x0, y1 - y0);
+      // 贴边的细碎块(截图边缘的图标、边框、发光)放大检测后常被认成一个字
+      // (例如左边缘 10x16 的色块被读成"租")。只丢弃「贴着边 且 明显不是一行字」的:
+      // 宽高都小于图宽/图高的 6%,真正的边缘文字(竖标签、贴边标题)不受影响。
+      const bool on_edge = dl.rect.x <= 2 || dl.rect.y <= 2 ||
+                           dl.rect.x + dl.rect.width >= img.cols - 2 ||
+                           dl.rect.y + dl.rect.height >= img.rows - 2;
+      if (on_edge && dl.rect.width < img.cols * 0.06 &&
+          dl.rect.height < img.rows * 0.06)
+        continue;
       lines.push_back(dl);
     }
   }
@@ -466,11 +475,16 @@ static std::string CtcDecode(const float* data, int T, int C) {
 static std::string RecLine(const cv::Mat& crop, std::string& err,
                            float* score = nullptr) {
   // 检测框按轮廓 unclip 出来的,行首/行尾的细符号(]、)、1 等)常常正好压在框边上被切掉。
-  // 先向外补 2px 竖 1px(复制边缘像素),给识别模型一点上下文,这类边角符号就能救回来。
+  // 先向外补一点边(复制边缘像素),给识别模型上下文,这类边角符号就能救回来。
+  // 补边量按行高取(约 9% 行高),图放大/缩小时相对比例不变——固定 2px 在大图上
+  // 相当于没补,小图上又补得太多。
   cv::Mat padded;
   const cv::Mat* src = &crop;
   if (crop.cols > 8 && crop.rows > 8) {
-    cv::copyMakeBorder(crop, padded, 1, 1, 2, 2, cv::BORDER_REPLICATE);
+    const int pad_x = std::max(2, (int)llround(crop.rows * 0.09));
+    const int pad_y = std::max(1, (int)llround(crop.rows * 0.045));
+    cv::copyMakeBorder(crop, padded, pad_y, pad_y, pad_x, pad_x,
+                       cv::BORDER_REPLICATE);
     src = &padded;
   }
 
@@ -775,11 +789,12 @@ std::string PaddleOcrRun(const std::vector<unsigned char>& bytes,
     }
   }
 
-  // --upscale=N:小图(最长边还不到 det-side)再放大一截。字太小、白字压在高光上
-  // 这类图,给检测器更多像素往往能把边角行救回来;默认 1.0 不放大,保持原行为
+  // --upscale=N:小图(最长边不到 960)再放大一截。字太小、白字压在高光上、
+  // 名字条被描边切成几截这类图,给检测器更多像素往往才能把行检全;默认 1.5,
+  // 大图(手机长截图等)不放大,保持原速度和原行为。--upscale=1 可关掉。
   if (g_upscale > 1.0f) {
     int mx2 = std::max(work.rows, work.cols);
-    if (mx2 > 0 && mx2 < g_det_limit) {
+    if (mx2 > 0 && mx2 < 960 && mx2 < g_det_limit) {
       double f = (double)g_upscale;
       double cap = (double)g_det_limit / (double)mx2;
       if (f > cap) f = cap;

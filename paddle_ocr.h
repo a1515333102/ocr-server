@@ -10,7 +10,7 @@ struct OcrParams {
   std::string dict_file;       // 识别字典 ppocr_keys_v1.txt
   int det_limit_side = 1288;   // 检测前图片最长边缩放上限(越大越准越慢;1288 对小字表格更友好)
   float min_score = 0.0f;      // 文本行置信度下限,低于它的结果丢弃(0 = 全保留)
-  float upscale = 1.0f;        // 小图放大倍数(1 = 不放大;小字/低对比图可试 1.5)
+  float upscale = 1.5f;        // 小图(最长边<960)放大倍数,默认 1.5;1 = 不放大
   bool det_dump = false;       // 把检测阶段的候选框(面积/置信度/采用或丢弃原因)打到 stderr
   int threads = 4;             // onnxruntime 单图内并行线程数(server 大模型建议设成核数)
 };

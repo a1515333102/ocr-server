@@ -56,15 +56,16 @@ jobs:
           png=$(docker run --rm -v "$PWD/testassets:/t:ro" $IMG --ocr-file=/t/ocr_smoke.png 2>/dev/null)
           echo "PNG  -> $png"
           echo "$png" | grep -q "识别回归测试" || { echo "!! PNG 识别回归失败"; exit 1; }
-          # 名字条被描边切成两截:合并后应能整行读出 "欧皇是一枝花"
-          lv=$(docker run --rm -v "$PWD/testassets:/t:ro" $IMG --ocr-file=/t/lv_name.jpg --det-dump 2>&1 | grep -v "INFO:0")
+          # 名字条被描边切成两截:小图默认放大 + 同基线合并后应能整行读出
+          lv=$(docker run --rm -v "$PWD/testassets:/t:ro" $IMG --ocr-file=/t/lv_name.jpg 2>/dev/null | grep -v "INFO:0")
           echo "LV   -> $lv"
-          echo "$lv" | grep -q "欧皇是一枝花" || { echo "!! 同行碎片合并回归失败"; exit 1; }
-          # 诊断:同一张图放大后再检测,看被漏掉的名字条主干能否被检出
-          for f in 1.5 2; do
-            echo "== upscale=$f =="
-            docker run --rm -v "$PWD/testassets:/t:ro" $IMG --ocr-file=/t/lv_name.jpg --upscale=$f --det-dump 2>&1 | grep -v "INFO:0" || true
-          done
+          echo "$lv" | grep -q "Lv70欧皇是一枝花" || { echo "!! 名字条整行识别失败"; exit 1; }
+          echo "$lv" | grep -q "玩家\[欧皇是一枝花\]的" || { echo "!! 行尾 ] 被切掉"; exit 1; }
+          # 小图放大后不能把标题旁边的杂字带进来
+          panel=$(docker run --rm -v "$PWD/testassets:/t:ro" $IMG --ocr-file=/t/b_panel.jpg 2>/dev/null | grep -v "INFO:0")
+          echo "PANEL-> $panel"
+          echo "$panel" | grep -q "确认" || { echo "!! 面板按钮识别失败"; exit 1; }
+          case "$panel" in *膚*) echo "!! 面板标题混入杂字"; exit 1;; esac
 
       # 提取纯 Linux 产物(二进制 + 运行库 + 模型),免装 Docker 直接部署
       - name: 提取产物
