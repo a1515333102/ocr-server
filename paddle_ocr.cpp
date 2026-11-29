@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -49,6 +50,8 @@ std::string g_det_in, g_det_out, g_cls_in, g_cls_out, g_rec_in, g_rec_out;
 std::vector<std::string> g_dict;
 std::mutex g_mutex;
 int g_det_limit = 960;
+float g_min_score = 0.0f;  // 低于该置信度的文本行丢弃(0 = 不过滤)
+int g_threads = 4;         // onnxruntime 线程数;server 大模型设成核数收益明显
 bool g_ready = false;
 
 // 与 PaddleOCR 默认参数保持一致
@@ -84,7 +87,7 @@ static bool MakeSession(const std::string& path, OrtSession** out_s,
     SetErr(st, err, "创建会话选项失败");
     return false;
   }
-  ort->SetIntraOpNumThreads(opt, 4);
+  ort->SetIntraOpNumThreads(opt, g_threads > 0 ? g_threads : 4);
   // 图优化级别默认已是最高(ORT_ENABLE_ALL),无需再设置
   st = ort->CreateSession(g_env, path.c_str(), opt, out_s);
   ort->ReleaseSessionOptions(opt);
@@ -233,7 +236,9 @@ static float BoxScore(const cv::Mat& pmap, const cv::Point2f pts[4]) {
   return (float)cv::mean(pmap(rc), mask)[0];
 }
 
-// 按四点透视裁剪出文本行;竖排(h > 1.5w)旋转为横向
+// 按四点透视裁剪出文本行
+// 竖排(高>1.5宽)不在这里猜方向:交给上层「横/顺时针/逆时针」三个候选择优,
+// 因为字被转 90° 时顺时针和逆时针各对应一种排版,只试一个方向必然有一半是反的
 static cv::Mat WarpCrop(const cv::Mat& img, const cv::Point2f pts[4]) {
   auto dist = [](const cv::Point2f& a, const cv::Point2f& b) {
     float dx = a.x - b.x, dy = a.y - b.y;
@@ -251,11 +256,6 @@ static cv::Mat WarpCrop(const cv::Mat& img, const cv::Point2f pts[4]) {
   cv::Mat crop;
   cv::warpPerspective(img, crop, M, cv::Size(W, H), cv::INTER_LINEAR,
                       cv::BORDER_REPLICATE);
-  if (H > W * 1.5f) {
-    cv::Mat t;
-    cv::transpose(crop, t);
-    cv::flip(t, crop, 0);
-  }
   return crop;
 }
 
@@ -273,8 +273,12 @@ static void DetPreprocess(const cv::Mat& img, cv::Mat& out) {
 }
 
 // 概率图 → 文本行裁剪图列表
+// 注意:prob 与 W/H 是「检测输入图」的尺寸,而 img 是原图,
+// 两者之间做过缩放(ratio + 32 对齐),框坐标必须换算回原图才能裁对位置
 static void DetPost(const cv::Mat& img, const float* prob, int H, int W,
                     std::vector<cv::Mat>& crops) {
+  const float sx = (float)img.cols / (float)std::max(W, 1);
+  const float sy = (float)img.rows / (float)std::max(H, 1);
   cv::Mat pmap(H, W, CV_32F, (void*)prob);
   cv::Mat bin, bin8;
   cv::threshold(pmap, bin, kDetThresh, 1.0, cv::THRESH_BINARY);
@@ -305,6 +309,11 @@ static void DetPost(const cv::Mat& img, const float* prob, int H, int W,
     cv::RotatedRect box(rrect.center, ns, rrect.angle);
     cv::Point2f bp[4];
     box.points(bp);
+    // 检测输入图坐标 → 原图坐标
+    for (int k = 0; k < 4; ++k) {
+      bp[k].x *= sx;
+      bp[k].y *= sy;
+    }
     OrderPoints(bp);
 
     cv::Mat crop = WarpCrop(img, bp);
@@ -375,14 +384,24 @@ static std::string CtcDecode(const float* data, int T, int C) {
   return s;
 }
 
-static std::string RecLine(const cv::Mat& crop, std::string& err) {
-  double ratio = (double)crop.cols / (double)crop.rows;
+static std::string RecLine(const cv::Mat& crop, std::string& err,
+                           float* score = nullptr) {
+  // 检测框按轮廓 unclip 出来的,行首/行尾的细符号(]、)、1 等)常常正好压在框边上被切掉。
+  // 先向外补 2px 竖 1px(复制边缘像素),给识别模型一点上下文,这类边角符号就能救回来。
+  cv::Mat padded;
+  const cv::Mat* src = &crop;
+  if (crop.cols > 8 && crop.rows > 8) {
+    cv::copyMakeBorder(crop, padded, 1, 1, 2, 2, cv::BORDER_REPLICATE);
+    src = &padded;
+  }
+
+  double ratio = (double)src->cols / (double)src->rows;
   int rw = (int)std::ceil(kRecH * ratio);
   if (rw < kRecMinW) rw = kRecMinW;
   if (rw > kRecMaxW) rw = kRecMaxW;
 
   cv::Mat resized;
-  cv::resize(crop, resized, cv::Size(rw, kRecH), 0, 0, cv::INTER_LINEAR);
+  cv::resize(*src, resized, cv::Size(rw, kRecH), 0, 0, cv::INTER_LINEAR);
 
   int W = std::max(rw, kRecPadW);
   cv::Mat pad(kRecH, W, CV_8UC3, cv::Scalar(0, 0, 0));
@@ -402,7 +421,20 @@ static std::string RecLine(const cv::Mat& crop, std::string& err) {
     err = "rec 输出维度异常";
     return "";
   }
-  return CtcDecode(out.data(), (int)oshape[1], (int)oshape[2]);
+  const int T = (int)oshape[1];
+  const int C = (int)oshape[2];
+  if (score) {  // 置信度 = 每帧最大概率的均值(与 PaddleOCR 一致)
+    double sum = 0.0;
+    for (int t = 0; t < T; ++t) {
+      const float* row = out.data() + (size_t)t * C;
+      float mx = row[0];
+      for (int c = 1; c < C; ++c)
+        if (row[c] > mx) mx = row[c];
+      sum += mx;
+    }
+    *score = (float)(sum / (T > 0 ? T : 1));
+  }
+  return CtcDecode(out.data(), T, C);
 }
 
 // 字典兜底:枚举 rec 模型元数据的全部自定义键,把值超长(>4000 字符)的当作字典
@@ -483,6 +515,43 @@ static bool LoadDictFromModel(OrtSession* rec, std::string& err) {
   return true;
 }
 
+// 字节头 → 格式名(解码失败时用来区分「格式不支持」和「根本不是图片」)
+static std::string SniffFormat(const std::vector<unsigned char>& b) {
+  if (b.empty()) return "空内容";
+  const unsigned char* p = b.data();
+  size_t n = b.size();
+  if (n >= 3 && p[0] == 0xFF && p[1] == 0xD8 && p[2] == 0xFF) return "jpeg";
+  if (n >= 8 && p[0] == 0x89 && p[1] == 'P' && p[2] == 'N' && p[3] == 'G')
+    return "png";
+  if (n >= 3 && p[0] == 'G' && p[1] == 'I' && p[2] == 'F') return "gif";
+  if (n >= 2 && p[0] == 'B' && p[1] == 'M') return "bmp";
+  if (n >= 12 && memcmp(p, "RIFF", 4) == 0 && memcmp(p + 8, "WEBP", 4) == 0)
+    return "webp";
+  if (n >= 12 && memcmp(p + 4, "ftyp", 4) == 0) {
+    std::string brand((const char*)p + 8, 4);
+    for (size_t i = 0; i < brand.size(); ++i)
+      if (brand[i] < 0x20 || brand[i] > 0x7E) brand[i] = '?';
+    return "heif/avif(ftyp=" + brand + ")";
+  }
+  if (n >= 4 && memcmp(p, "II*\0", 4) == 0) return "tiff";
+  if (n >= 4 && memcmp(p, "MM\0*", 4) == 0) return "tiff";
+  if (p[0] == '<') return "html/xml(不是图片)";
+  if (p[0] == '{' || p[0] == '[') return "json(不是图片)";
+  return "未知";
+}
+
+// 前若干字节的十六进制,便于人工核对
+static std::string HexHead(const std::vector<unsigned char>& b, size_t n) {
+  static const char* kHex = "0123456789abcdef";
+  std::string s;
+  for (size_t i = 0; i < n && i < b.size(); ++i) {
+    if (!s.empty()) s += ' ';
+    s += kHex[b[i] >> 4];
+    s += kHex[b[i] & 0x0F];
+  }
+  return s;
+}
+
 }  // namespace
 
 // ---------------- 对外接口 ----------------
@@ -492,6 +561,8 @@ bool PaddleOcrInit(const OcrParams& p, std::string& err) {
   if (g_ready) return true;
 
   g_det_limit = p.det_limit_side;
+  g_min_score = p.min_score;
+  g_threads = p.threads > 0 ? p.threads : 4;
 
   ort = OrtGetApiBase()->GetApi(ORT_API_VERSION);
   if (!ort) {
@@ -547,9 +618,10 @@ bool PaddleOcrInit(const OcrParams& p, std::string& err) {
 bool PaddleOcrReady() { return g_ready; }
 
 std::string PaddleOcrRun(const std::vector<unsigned char>& bytes,
-                         std::string& err) {
+                         std::string& err, std::string* stats) {
   std::lock_guard<std::mutex> lock(g_mutex);
   err.clear();
+  if (stats) stats->clear();
   if (!g_ready) {
     err = "OCR 未初始化";
     return "";
@@ -559,13 +631,34 @@ std::string PaddleOcrRun(const std::vector<unsigned char>& bytes,
       cv::Mat(1, (int)bytes.size(), CV_8UC1, (void*)bytes.data()),
       kImreadColor);
   if (img.empty()) {
-    err = "图片解析失败(支持 jpg/png/bmp/webp 等常见格式)";
+    // 这里只可能是「解不开」:要么字节根本不是图片(链接过期返回网页等),
+    // 要么是当前 OpenCV 没编译该解码器(webp/gif/heic),把线索打全便于排查
+    err = "图片解码失败: 格式=" + SniffFormat(bytes) + " 大小=" +
+          std::to_string(bytes.size()) + "B 头部=" + HexHead(bytes, 8);
     return "";
+  }
+
+  // kImreadColor(IMREAD_COLOR)保证输出 3 通道 BGR,下面按 3 通道处理
+  if (img.channels() != 3) {
+    err = "图片解码异常: 通道数=" + std::to_string(img.channels());
+    return "";
+  }
+
+  // 小图(表情包、缩略图)先放大:DB 检测在几十像素的图上基本检测不到文字
+  const int kDetMinSide = 320;
+  const double kDetMaxUpscale = 6.0;
+  cv::Mat work = img;
+  int mx = std::max(img.rows, img.cols);
+  if (mx > 0 && mx < kDetMinSide) {
+    double f = std::min(kDetMaxUpscale, (double)kDetMinSide / (double)mx);
+    if (f > 1.0) {
+      cv::resize(img, work, cv::Size(), f, f, cv::INTER_CUBIC);
+    }
   }
 
   // det
   cv::Mat det_in;
-  DetPreprocess(img, det_in);
+  DetPreprocess(work, det_in);
   const float dmean[3] = {0.485f, 0.456f, 0.406f};
   const float dstd[3] = {0.229f, 0.224f, 0.225f};
   std::vector<float> input;
@@ -586,20 +679,68 @@ std::string PaddleOcrRun(const std::vector<unsigned char>& bytes,
   }
 
   std::vector<cv::Mat> crops;
-  DetPost(img, prob.data(), (int)pshape[2], (int)pshape[3], crops);
-  if (crops.empty()) return "";  // 没检测到文字 → 空
+  DetPost(work, prob.data(), (int)pshape[2], (int)pshape[3], crops);
+  if (crops.empty()) {
+    if (stats) {
+      stats->assign("size=");
+      *stats += std::to_string(img.cols);
+      *stats += "x";
+      *stats += std::to_string(img.rows);
+      *stats += " boxes=0";
+    }
+    return "";  // 没检测到文字 → 空
+  }
 
   // cls + rec;所有文本块合并为一行(空行丢弃、块间用空格分隔),不返回换行符
   std::string text;
+  double score_sum = 0.0;
+  int kept = 0;
   for (size_t i = 0; i < crops.size(); ++i) {
-    if (ClsIsUpsideDown(crops[i])) cv::flip(crops[i], crops[i], -1);
-    std::string one = RecLine(crops[i], err);
-    if (!err.empty()) return "";
-    size_t b = one.find_first_not_of(" \t");
+    const cv::Mat& crop = crops[i];
+    // 竖排的框(高 > 1.5 宽)三个候选择优:原样 / 顺时针 90 / 逆时针 90。
+    // 之前固定转一个方向,另一种排版的竖排文字必然读成乱码
+    const bool tall = crop.rows > crop.cols * 1.5f;
+    const int tries = tall ? 3 : 1;
+    std::string best_text;
+    float best_score = -1.0f;
+    for (int k = 0; k < tries; ++k) {
+      cv::Mat cand;
+      if (k == 0) {
+        cand = crop;
+      } else {
+        cv::transpose(crop, cand);
+        cv::flip(cand, cand, k == 1 ? 1 : 0);  // k=1 顺时针 90,k=2 逆时针 90
+      }
+      if (ClsIsUpsideDown(cand)) cv::flip(cand, cand, -1);
+      float sc = 0.0f;
+      std::string one = RecLine(cand, err, &sc);
+      if (!err.empty()) return "";
+      if (sc > best_score) {
+        best_score = sc;
+        best_text = one;
+      }
+    }
+    if (best_score < g_min_score) continue;  // 置信度过低,当噪声丢弃
+    size_t b = best_text.find_first_not_of(" \t");
     if (b == std::string::npos) continue;
-    size_t e = one.find_last_not_of(" \t");
+    size_t e = best_text.find_last_not_of(" \t");
     if (!text.empty()) text += " ";
-    text.append(one, b, e - b + 1);
+    text.append(best_text, b, e - b + 1);
+    score_sum += best_score;
+    ++kept;
+  }
+
+  if (stats) {
+    *stats = "size=" + std::to_string(img.cols) + "x" + std::to_string(img.rows);
+    if (work.cols != img.cols) {
+      *stats += "(放大" + std::to_string(work.cols) + "x" +
+                std::to_string(work.rows) + ")";
+    }
+    *stats += " boxes=" + std::to_string(crops.size());
+    *stats += " kept=" + std::to_string(kept);
+    char buf[32];
+    snprintf(buf, sizeof(buf), " avg=%.2f", kept ? score_sum / kept : 0.0);
+    *stats += buf;
   }
   return text;
 }

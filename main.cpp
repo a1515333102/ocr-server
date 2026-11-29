@@ -46,6 +46,7 @@ static bool g_verify_ssl = false;  // 下载图片时是否校验 https 证书
 
 static std::atomic<int> g_active(0);  // 当前并发连接数
 static OcrParams g_params;
+static std::string g_models_dir = "models";  // 模型扫描目录(--model=server 时指向 models/server)
 
 // ---------------- 日志 ----------------
 static void LogLine(const std::string& s) {
@@ -146,8 +147,52 @@ static size_t CurlWrite(char* p, size_t sz, size_t n, void* ud) {
   return total;
 }
 
+// 下载结果的特征描述:失败时用来判断是「格式不支持」还是「拿到的根本不是图片」
+// (QQ/微信 CDN 链接过期后常返回 200 + 一段错误页,光看"解码失败"没法排查)
+static std::string DescribeBytes(const std::vector<unsigned char>& b,
+                                const std::string& ctype) {
+  std::string s = "content-type=" + (ctype.empty() ? std::string("(无)") : ctype);
+  s += " 大小=" + std::to_string(b.size()) + "B";
+  if (b.empty()) {
+    s += " 内容为空";
+    return s;
+  }
+  const unsigned char* p = b.data();
+  size_t n = b.size();
+  std::string kind = "未知";
+  if (n >= 3 && p[0] == 0xFF && p[1] == 0xD8 && p[2] == 0xFF) kind = "jpeg";
+  else if (n >= 8 && p[0] == 0x89 && p[1] == 'P' && p[2] == 'N' && p[3] == 'G')
+    kind = "png";
+  else if (n >= 3 && p[0] == 'G' && p[1] == 'I' && p[2] == 'F') kind = "gif";
+  else if (n >= 2 && p[0] == 'B' && p[1] == 'M') kind = "bmp";
+  else if (n >= 12 && memcmp(p, "RIFF", 4) == 0 && memcmp(p + 8, "WEBP", 4) == 0)
+    kind = "webp";
+  else if (n >= 12 && memcmp(p + 4, "ftyp", 4) == 0) {
+    std::string brand((const char*)p + 8, 4);
+    for (size_t i = 0; i < brand.size(); ++i)
+      if (brand[i] < 0x20 || brand[i] > 0x7E) brand[i] = '?';
+    kind = "heif/avif(ftyp=" + brand + ")";
+  } else if (p[0] == '<') {
+    kind = "html/xml(不是图片)";
+  } else if (p[0] == '{' || p[0] == '[') {
+    kind = "json(不是图片)";
+  }
+  s += " 格式=" + kind;
+
+  static const char* kHex = "0123456789abcdef";
+  std::string head;
+  for (size_t i = 0; i < n && i < 8; ++i) {
+    if (!head.empty()) head += ' ';
+    head += kHex[p[i] >> 4];
+    head += kHex[p[i] & 0x0F];
+  }
+  s += " 头部=" + head;
+  return s;
+}
+
 static bool DownloadImage(const std::string& url,
-                          std::vector<unsigned char>& out, std::string& err) {
+                          std::vector<unsigned char>& out, std::string& err,
+                          std::string* ctype = nullptr) {
   CURL* c = curl_easy_init();
   if (!c) {
     err = "curl 初始化失败";
@@ -171,6 +216,10 @@ static bool DownloadImage(const std::string& url,
   CURLcode rc = curl_easy_perform(c);
   long http_code = 0;
   curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &http_code);
+  char* ct = nullptr;
+  curl_easy_getinfo(c, CURLINFO_CONTENT_TYPE, &ct);
+  // ct 指向 libcurl 内部缓冲,cleanup 后失效,先拷出来
+  if (ctype) *ctype = (ct ? ct : "");
   curl_easy_cleanup(c);
 
   if (rc != CURLE_OK) {
@@ -367,7 +416,7 @@ static void HandleConnection(int fd) {
                       (path == "/" && (method == "POST" || method == "PUT"));
   if (is_ocr) {
     auto t0 = std::chrono::steady_clock::now();
-    std::string url, errmsg;
+    std::string url, errmsg, stats;
     int status = 200;
     bool ok = true;
 
@@ -396,14 +445,17 @@ static void HandleConnection(int fd) {
     std::string text;
     if (ok) {
       std::vector<unsigned char> img;
-      if (!DownloadImage(url, img, errmsg)) {
+      std::string ctype;
+      if (!DownloadImage(url, img, errmsg, &ctype)) {
         ok = false;
         status = 500;
       } else {
-        text = PaddleOcrRun(img, errmsg);
+        text = PaddleOcrRun(img, errmsg, &stats);
         if (!errmsg.empty()) {
           ok = false;
           status = 500;
+          // 解不开时把下载到的内容特征一起打出来,一眼看出是链接过期还是格式问题
+          errmsg += " [" + DescribeBytes(img, ctype) + "]";
         }
       }
     }
@@ -414,7 +466,8 @@ static void HandleConnection(int fd) {
 
     if (ok) {
       LogLine("OCR 成功 ms=" + std::to_string(ms) +
-              " text_len=" + std::to_string(text.size()) + " url=" + url +
+              " text_len=" + std::to_string(text.size()) +
+              (stats.empty() ? "" : " " + stats) + " url=" + url +
               " 识别文本: " + text);
       SendRaw(fd, 200, "text/plain; charset=utf-8", text);
     } else {
@@ -430,30 +483,47 @@ static void HandleConnection(int fd) {
 
 // ---------------- 模型路径 ----------------
 
-// 没有显式指定路径时,从 ./models 目录自动扫描(det/rec/cls/字典)
-static void ResolveDefaultModels(OcrParams& p) {
-  if (!p.det_model.empty() && !p.rec_model.empty() && !p.dict_file.empty())
-    return;
-  DIR* d = opendir("models");
+// 没有显式指定路径时,从模型目录自动扫描(det/rec/cls/字典)
+// 目录由 --models=DIR 或 --model=server(等价 models/server)指定,默认 models
+static void ScanModelDir(OcrParams& p, const std::string& dir) {
+  DIR* d = opendir(dir.c_str());
   if (!d) return;
   struct dirent* e;
   while ((e = readdir(d)) != nullptr) {
     std::string n = e->d_name;
     if (n.size() > 5 && n.find(".onnx") != std::string::npos) {
       if (p.det_model.empty() && n.find("det") != std::string::npos)
-        p.det_model = "models/" + n;
+        p.det_model = dir + "/" + n;
       else if (p.rec_model.empty() && n.find("rec") != std::string::npos)
-        p.rec_model = "models/" + n;
+        p.rec_model = dir + "/" + n;
       else if (p.cls_model.empty() && n.find("cls") != std::string::npos)
-        p.cls_model = "models/" + n;
+        p.cls_model = dir + "/" + n;
     } else if (p.dict_file.empty() && n.size() > 4 &&
                n.find(".txt") != std::string::npos &&
                (n.find("keys") != std::string::npos ||
                 n.find("dict") != std::string::npos)) {
-      p.dict_file = "models/" + n;  // 只认字典文件,避免误选打包元数据 txt
+      p.dict_file = dir + "/" + n;  // 只认字典文件,避免误选打包元数据 txt
     }
   }
   closedir(d);
+}
+
+static void ResolveDefaultModels(OcrParams& p) {
+  if (!p.det_model.empty() && !p.rec_model.empty() && !p.dict_file.empty())
+    return;
+  DIR* d = opendir(g_models_dir.c_str());
+  if (d) {
+    closedir(d);
+  } else if (g_models_dir != "models") {
+    std::cerr << "警告: 模型目录 " << g_models_dir
+              << " 不存在,回退 models/(server 版请先执行 bash models_fetch.sh server)\n";
+    g_models_dir = "models";
+  }
+  ScanModelDir(p, g_models_dir);
+  // 子目录(如 models/server)里只放了模型时,字典/方向模型回退到父目录 models/
+  if (g_models_dir != "models" &&
+      (p.dict_file.empty() || p.cls_model.empty()))
+    ScanModelDir(p, "models");
 }
 
 static void PrintUsage() {
@@ -471,7 +541,11 @@ static void PrintUsage() {
       << "  --rec=文件         文本识别模型 onnx\n"
       << "  --cls=文件         方向分类模型 onnx(可缺省)\n"
       << "  --dict=文件        识别字典 txt(默认扫描 models/*.txt)\n"
-      << "  --det-side=N       检测前最长边缩放上限,默认 960(越大越准越慢)\n"
+      << "  --model=server     用 models/server/ 下的 server 版大模型(更准,单张慢 10 倍以上)\n"
+      << "  --models=目录      指定模型扫描目录(默认 models)\n"
+      << "  --threads=N        推理线程数,默认 4(server 版建议设成 CPU 核数)\n"
+      << "  --det-side=N       检测前最长边缩放上限,默认 1288(越大越准越慢)\n"
+      << "  --min-score=0.6    丢弃置信度低于该值的文本行(0-1,默认 0 不过滤)\n"
       << "  --verify-ssl       下载图片时校验 https 证书\n"
       << "  --selftest         自检(加载模型后退出)\n"
       << "\n"
@@ -506,6 +580,19 @@ int main(int argc, char** argv) {
       g_params.dict_file = a.c_str() + 7;
     } else if (a.rfind("--det-side=", 0) == 0) {
       g_params.det_limit_side = atoi(a.c_str() + 11);
+    } else if (a.rfind("--models=", 0) == 0) {
+      g_models_dir = a.c_str() + 9;
+    } else if (a.rfind("--model=", 0) == 0) {
+      // 一键切换模型档位:mobile(默认) / server(大模型,更准更慢)
+      std::string v = a.c_str() + 8;
+      if (v == "server" || v == "big") g_models_dir = "models/server";
+      else g_models_dir = "models";
+    } else if (a.rfind("--threads=", 0) == 0) {
+      g_params.threads = atoi(a.c_str() + 10);
+    } else if (a.rfind("--min-score=", 0) == 0) {
+      g_params.min_score = (float)atof(a.c_str() + 12);
+      if (g_params.min_score < 0.0f) g_params.min_score = 0.0f;
+      if (g_params.min_score > 1.0f) g_params.min_score = 1.0f;
     } else if (a == "--verify-ssl") {
       g_verify_ssl = true;
     } else if (a == "--selftest") {
@@ -531,7 +618,8 @@ int main(int argc, char** argv) {
   if (!PaddleOcrInit(g_params, err)) {
     std::cerr << "OCR 初始化失败: " << err << "\n"
               << "排查:\n"
-              << "  1. models/ 目录里是否有 det/rec onnx 模型和字典 txt(models_fetch.sh)\n"
+              << "  1. " << g_models_dir
+              << "/ 目录里是否有 det/rec onnx 模型和字典 txt(models_fetch.sh)\n"
               << "  2. lib/ 里是否有 libonnxruntime.so(ort_fetch.sh)\n"
               << "  3. 用 ./ocr-server --selftest 单独测试\n";
     return 1;
@@ -580,6 +668,13 @@ int main(int argc, char** argv) {
   LogLine("OCR 服务已启动 http://" + host + ":" + std::to_string(port));
   LogLine("模型 det=" + g_params.det_model + " rec=" + g_params.rec_model +
           (g_params.cls_model.empty() ? "" : " cls=" + g_params.cls_model));
+  LogLine("参数 线程=" + std::to_string(g_params.threads) +
+          " det-side=" + std::to_string(g_params.det_limit_side) +
+          " min-score=" + std::to_string(g_params.min_score));
+  if (g_params.det_model.find("server") != std::string::npos &&
+      g_params.det_limit_side > 960)
+    LogLine("提示: server 版检测模型建议配 --det-side=960(更强,960 约等于 mobile 1288 的检出),"
+            "否则单张检测可能超过 4 秒");
   LogLine("测试: curl 'http://127.0.0.1:" + std::to_string(port) + "/ping'");
 
   while (true) {
